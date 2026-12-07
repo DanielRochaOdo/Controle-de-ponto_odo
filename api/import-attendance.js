@@ -6,6 +6,7 @@ import {
   normalizeAttendanceDay,
   getEmployeeById,
   listEmployees,
+  getFlashConfigurationError,
 } from './_lib/flash.js';
 import {
   attendanceIdentity,
@@ -250,7 +251,8 @@ export default async function handler(req, res) {
     return res.status(400).json({ error: 'Selecione um período de até 62 dias.' });
   }
 
-  if (!process.env.FLASH_API_KEY) return res.status(500).json({ stage: 'configuração', error: 'FLASH_API_KEY não configurada.' });
+  const flashConfigurationError = getFlashConfigurationError();
+  if (flashConfigurationError) return res.status(500).json({ stage: 'configuração', error: flashConfigurationError });
 
   const missingCompanies = getMissingFlashCompanies();
   if (missingCompanies.length) {
