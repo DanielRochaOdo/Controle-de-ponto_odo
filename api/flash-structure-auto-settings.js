@@ -1,4 +1,5 @@
 import { createClient } from '@supabase/supabase-js';
+import { getFlashConfigurationError } from './_lib/flash.js';
 import { getFlashCompanies } from './_lib/flashCompanies.js';
 
 const getServerClient = () => {
@@ -85,7 +86,8 @@ export default async function handler(req, res) {
     if (typeof enabled !== 'boolean') return res.status(400).json({ error: 'Informe se a sincronização automática deve ficar ativa.' });
 
     if (enabled) {
-      if (!process.env.FLASH_API_KEY) return res.status(500).json({ error: 'FLASH_API_KEY não configurada no backend.' });
+      const flashConfigurationError = getFlashConfigurationError();
+      if (flashConfigurationError) return res.status(500).json({ error: flashConfigurationError });
       const missingCompanies = getFlashCompanies().filter((company) => !company.id);
       if (missingCompanies.length) {
         return res.status(409).json({ error: `Configure todas as empresas Flash no backend antes de ativar (${missingCompanies.length} pendente(s)).` });
