@@ -1,4 +1,5 @@
 import { createClient } from '@supabase/supabase-js';
+import { getFlashConfigurationError } from '../api/_lib/flash.js';
 import { getFlashCompanies } from '../api/_lib/flashCompanies.js';
 import { syncFlashStructureTarget } from '../api/sync-flash-structure.js';
 
@@ -68,7 +69,8 @@ async function main() {
   }
 
   try {
-    if (!process.env.FLASH_API_KEY) throw new Error('FLASH_API_KEY não está configurada nas Secrets do GitHub.');
+    const flashConfigurationError = getFlashConfigurationError();
+    if (flashConfigurationError) throw new Error(`${flashConfigurationError} Configure o gateway nas Secrets do GitHub.`);
     const companies = getFlashCompanies();
     const missingCompanies = companies.filter((company) => !company.id);
     if (missingCompanies.length) {
