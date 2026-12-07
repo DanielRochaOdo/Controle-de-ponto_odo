@@ -6,6 +6,7 @@ import {
   listTimetableAllocations,
   parseTimetableName,
   flashGet,
+  getFlashConfigurationError,
 } from './_lib/flash.js';
 import { getFlashCompanies } from './_lib/flashCompanies.js';
 
@@ -596,7 +597,8 @@ export default async function handler(req, res) {
 
   const token = getToken(req);
   if (!token) return res.status(401).json({ error: 'Não autenticado.' });
-  if (!process.env.FLASH_API_KEY) return res.status(500).json({ stage: 'configuração', error: 'FLASH_API_KEY não configurada.' });
+  const flashConfigurationError = getFlashConfigurationError();
+  if (flashConfigurationError) return res.status(500).json({ stage: 'configuração', error: flashConfigurationError });
 
   const { companyKey, target } = req.body || {};
   if (!companyKey || !VALID_TARGETS.has(target)) {
