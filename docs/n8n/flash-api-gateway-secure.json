@@ -1,0 +1,317 @@
+{
+  "name": "Flash API Gateway - Cifrado v1",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "flash-api-gateway-secure",
+        "authentication": "none",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "id": "c761ca2f-8d64-45ad-a620-000000000001",
+      "name": "Webhook cifrado",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2.1,
+      "position": [
+        0,
+        0
+      ],
+      "webhookId": "c761ca2f-8d64-45ad-a620-000000000101",
+      "notesInFlow": true,
+      "notes": "Autenticação por JWE A256GCM. Não enviar Bearer. Importar desativado."
+    },
+    {
+      "parameters": {
+        "jsCode": "let crypto;\nlet secret;\nfunction rejectGateway(statusCode) {\n  return [{json: {\n    authorized: false, valid: false, statusCode,\n    body: {error: statusCode === 503 ? 'FLASH_GATEWAY_UNAVAILABLE' : 'FLASH_GATEWAY_UNAUTHORIZED'},\n  }}];\n}\ntry {\n  crypto = require('crypto');\n  secret = $env.FLASH_GATEWAY_KEY;\n  if (!validGatewayKey(secret)) return rejectGateway(503);\n} catch {\n  return rejectGateway(503);\n}\n\n\n// Protocol v1: compact JWE, direct AES-256-GCM. Derive independent direction keys.\nconst REQUEST_LIMIT = 32768;\nconst RESPONSE_LIMIT = 16 * 1024 * 1024;\nconst TTL = 60000;\nconst SKEW = 15000;\n\nfunction validGatewayKey(secret) {\n  return typeof secret === 'string' && /^[0-9a-fA-F]{64}$/.test(secret);\n}\n\nfunction directionKey(secret, direction) {\n  if (!validGatewayKey(secret) || !['request', 'response'].includes(direction)) {\n    throw new Error('Invalid gateway key or direction');\n  }\n  return Buffer.from(crypto.hkdfSync(\n    'sha256', Buffer.from(secret, 'hex'), Buffer.from('flash-gateway-v1', 'utf8'),\n    Buffer.from(direction, 'utf8'), 32,\n  ));\n}\n\nfunction protectedHeader(direction) {\n  return Buffer.from(JSON.stringify({\n    alg: 'dir', enc: 'A256GCM', typ: 'flash-gateway-v1-' + direction,\n  }), 'utf8').toString('base64url');\n}\n\nfunction strictDecode(value) {\n  if (typeof value !== 'string' || !/^[A-Za-z0-9_-]+$/.test(value)) {\n    throw new Error('Invalid base64url');\n  }\n  const decoded = Buffer.from(value, 'base64url');\n  if (decoded.toString('base64url') !== value) throw new Error('Noncanonical base64url');\n  return decoded;\n}\n\nfunction sealGatewayMessage(secret, direction, payload) {\n  const key = directionKey(secret, direction);\n  const header = protectedHeader(direction);\n  const iv = crypto.randomBytes(12);\n  const cipher = crypto.createCipheriv('aes-256-gcm', key, iv, { authTagLength: 16 });\n  cipher.setAAD(Buffer.from(header, 'ascii'));\n  const ciphertext = Buffer.concat([cipher.update(JSON.stringify(payload), 'utf8'), cipher.final()]);\n  const result = [header, '', iv.toString('base64url'), ciphertext.toString('base64url'),\n    cipher.getAuthTag().toString('base64url')].join('.');\n  const limit = direction === 'request' ? REQUEST_LIMIT : RESPONSE_LIMIT;\n  if (result.length > limit) throw new Error('Gateway message too large');\n  return result;\n}\n\nfunction openGatewayMessage(secret, direction, value) {\n  const limit = direction === 'request' ? REQUEST_LIMIT : RESPONSE_LIMIT;\n  if (typeof value !== 'string' || value.length > limit) throw new Error('Invalid envelope');\n  const parts = value.split('.');\n  if (parts.length !== 5 || parts[0] !== protectedHeader(direction) || parts[1] !== '') {\n    throw new Error('Invalid JWE protected header');\n  }\n  const iv = strictDecode(parts[2]);\n  const ciphertext = strictDecode(parts[3]);\n  const tag = strictDecode(parts[4]);\n  if (iv.length !== 12 || tag.length !== 16) throw new Error('Invalid IV or tag');\n  const decipher = crypto.createDecipheriv('aes-256-gcm', directionKey(secret, direction), iv, { authTagLength: 16 });\n  decipher.setAAD(Buffer.from(parts[0], 'ascii'));\n  decipher.setAuthTag(tag);\n  const plaintext = Buffer.concat([decipher.update(ciphertext), decipher.final()]);\n  const payload = JSON.parse(plaintext.toString('utf8'));\n  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) throw new Error('Invalid payload');\n  return payload;\n}\n\nfunction createGatewayRequest(target, path, query) {\n  const issuedAt = Date.now();\n  return { requestId: crypto.randomUUID(), issuedAt, expiresAt: issuedAt + TTL, target, path, query };\n}\n\nfunction validateGatewayRequest(request, now = Date.now()) {\n  if (typeof request?.requestId !== 'string' ||\n      !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(request.requestId) ||\n      !Number.isSafeInteger(request.issuedAt) || !Number.isSafeInteger(request.expiresAt) ||\n      request.expiresAt !== request.issuedAt + TTL ||\n      request.issuedAt > now + SKEW || now > request.expiresAt) {\n    throw new Error('Expired or invalid request');\n  }\n}\n\nfunction validateGatewayResponse(response, requestId) {\n  if (response?.requestId !== requestId || !Number.isInteger(response.statusCode) ||\n      response.statusCode < 200 || response.statusCode > 599 ||\n      !Object.prototype.hasOwnProperty.call(response, 'payload')) {\n    throw new Error('Unbound or invalid response');\n  }\n  return response;\n}\n\n\nlet request;\ntry {\n  request = openGatewayMessage(secret, 'request', $json.body?.jwe);\n  validateGatewayRequest(request);\n} catch {\n  return rejectGateway(403);\n}\n\nconst target = request.target;\nconst path = request.path;\nconst query = request.query;\nconst bases = {\n  core: 'https://api.flashapp.services/core/v1/',\n  attendance: 'https://api.flashapp.services/time-and-attendance/v1/',\n};\nconst routes = {\n  core: [\n    { name: 'employees-list', match: /^employees$/, allowed: ['page','limit','companyId','externalIds'], required: ['page','limit','companyId'] },\n    { name: 'employee-detail', match: /^employees\\/[A-Za-z0-9_-]+$/, allowed: [], required: [] },\n    { name: 'departments', match: /^departments$/, allowed: ['companyId'], required: ['companyId'] },\n  ],\n  attendance: [\n    { name: 'timetable-allocations', match: /^timetables\\/allocations$/, allowed: ['companyId','startDate','endDate','employeeId','externalId'], required: ['companyId','startDate','endDate'] },\n    { name: 'attendance-day', match: /^attendance\\/day$/, allowed: ['companyId','date'], required: ['companyId','date'] },\n    { name: 'events', match: /^events$/, allowed: ['year','month','companyId'], required: ['year','month','companyId'] },\n  ],\n};\nfunction rejectRoute(message) {\n  return [{json: {\n    authorized: true, valid: false, requestId: request.requestId, statusCode: 400,\n    payload: {error: 'FLASH_GATEWAY_REQUEST_REJECTED', message},\n  }}];\n}\n\nif (typeof target !== 'string' || !Object.prototype.hasOwnProperty.call(bases, target)) {\n  return rejectRoute('Target inválido.');\n}\nif (typeof path !== 'string' || !path || path.length > 180 || path.includes('..') || /[?#\\\\]/.test(path)) {\n  return rejectRoute('Path inválido.');\n}\nif (!query || typeof query !== 'object' || Array.isArray(query)) {\n  return rejectRoute('Query inválida.');\n}\nconst route = routes[target].find((candidate) => candidate.match.test(path));\nif (!route) return rejectRoute('Endpoint não permitido.');\nif (Object.keys(query).some((key) => !route.allowed.includes(key))) {\n  return rejectRoute('Parâmetro não permitido.');\n}\nif (route.required.some((key) => !Object.prototype.hasOwnProperty.call(query, key) ||\n    typeof query[key] !== 'string' || !query[key].trim())) {\n  return rejectRoute('Parâmetro obrigatório ausente.');\n}\nconst pairs = [];\nfor (const [key, value] of Object.entries(query)) {\n  if (typeof value !== 'string' || value.length > 2048) {\n    return rejectRoute('Valor de query inválido.');\n  }\n  if (value !== '') pairs.push(encodeURIComponent(key) + '=' + encodeURIComponent(value));\n}\nreturn [{json: {\n  authorized: true, valid: true, requestId: request.requestId,\n  url: bases[target] + path + (pairs.length ? '?' + pairs.join('&') : ''),\n}}];\n"
+      },
+      "id": "c761ca2f-8d64-45ad-a620-000000000002",
+      "name": "Autenticar e validar",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        240,
+        0
+      ],
+      "notesInFlow": true,
+      "notes": "Requer crypto e FLASH_GATEWAY_KEY de 64 caracteres hexadecimais no ambiente autorizado do n8n."
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "c761ca2f-8d64-45ad-a620-000000000003-condition",
+              "leftValue": "={{ $json.authorized }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "c761ca2f-8d64-45ad-a620-000000000003",
+      "name": "Autenticado?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        480,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "c761ca2f-8d64-45ad-a620-000000000004-condition",
+              "leftValue": "={{ $json.valid }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "c761ca2f-8d64-45ad-a620-000000000004",
+      "name": "Endpoint permitido?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        720,
+        -100
+      ]
+    },
+    {
+      "parameters": {
+        "url": "={{ $json.url }}",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Accept",
+              "value": "application/json"
+            }
+          ]
+        },
+        "options": {
+          "timeout": 30000,
+          "redirect": {
+            "redirect": {
+              "followRedirects": false
+            }
+          },
+          "allowUnauthorizedCerts": false,
+          "response": {
+            "response": {
+              "fullResponse": true,
+              "neverError": true,
+              "responseFormat": "json"
+            }
+          }
+        }
+      },
+      "id": "c761ca2f-8d64-45ad-a620-000000000005",
+      "name": "Flash API",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        960,
+        -200
+      ],
+      "onError": "continueRegularOutput",
+      "notesInFlow": true,
+      "notes": "Selecione a credencial HTTP Header Auth da Flash já configurada. Não inclua segredos no workflow."
+    },
+    {
+      "parameters": {
+        "jsCode": "let crypto;\nlet secret;\ntry {\n  crypto = require('crypto');\n  secret = $env.FLASH_GATEWAY_KEY;\n  if (!validGatewayKey(secret)) throw new Error('Invalid key');\n} catch {\n  return [{json: {statusCode: 503, body: {error: 'FLASH_GATEWAY_UNAVAILABLE'}}}];\n}\n\n\n// Protocol v1: compact JWE, direct AES-256-GCM. Derive independent direction keys.\nconst REQUEST_LIMIT = 32768;\nconst RESPONSE_LIMIT = 16 * 1024 * 1024;\nconst TTL = 60000;\nconst SKEW = 15000;\n\nfunction validGatewayKey(secret) {\n  return typeof secret === 'string' && /^[0-9a-fA-F]{64}$/.test(secret);\n}\n\nfunction directionKey(secret, direction) {\n  if (!validGatewayKey(secret) || !['request', 'response'].includes(direction)) {\n    throw new Error('Invalid gateway key or direction');\n  }\n  return Buffer.from(crypto.hkdfSync(\n    'sha256', Buffer.from(secret, 'hex'), Buffer.from('flash-gateway-v1', 'utf8'),\n    Buffer.from(direction, 'utf8'), 32,\n  ));\n}\n\nfunction protectedHeader(direction) {\n  return Buffer.from(JSON.stringify({\n    alg: 'dir', enc: 'A256GCM', typ: 'flash-gateway-v1-' + direction,\n  }), 'utf8').toString('base64url');\n}\n\nfunction strictDecode(value) {\n  if (typeof value !== 'string' || !/^[A-Za-z0-9_-]+$/.test(value)) {\n    throw new Error('Invalid base64url');\n  }\n  const decoded = Buffer.from(value, 'base64url');\n  if (decoded.toString('base64url') !== value) throw new Error('Noncanonical base64url');\n  return decoded;\n}\n\nfunction sealGatewayMessage(secret, direction, payload) {\n  const key = directionKey(secret, direction);\n  const header = protectedHeader(direction);\n  const iv = crypto.randomBytes(12);\n  const cipher = crypto.createCipheriv('aes-256-gcm', key, iv, { authTagLength: 16 });\n  cipher.setAAD(Buffer.from(header, 'ascii'));\n  const ciphertext = Buffer.concat([cipher.update(JSON.stringify(payload), 'utf8'), cipher.final()]);\n  const result = [header, '', iv.toString('base64url'), ciphertext.toString('base64url'),\n    cipher.getAuthTag().toString('base64url')].join('.');\n  const limit = direction === 'request' ? REQUEST_LIMIT : RESPONSE_LIMIT;\n  if (result.length > limit) throw new Error('Gateway message too large');\n  return result;\n}\n\nfunction openGatewayMessage(secret, direction, value) {\n  const limit = direction === 'request' ? REQUEST_LIMIT : RESPONSE_LIMIT;\n  if (typeof value !== 'string' || value.length > limit) throw new Error('Invalid envelope');\n  const parts = value.split('.');\n  if (parts.length !== 5 || parts[0] !== protectedHeader(direction) || parts[1] !== '') {\n    throw new Error('Invalid JWE protected header');\n  }\n  const iv = strictDecode(parts[2]);\n  const ciphertext = strictDecode(parts[3]);\n  const tag = strictDecode(parts[4]);\n  if (iv.length !== 12 || tag.length !== 16) throw new Error('Invalid IV or tag');\n  const decipher = crypto.createDecipheriv('aes-256-gcm', directionKey(secret, direction), iv, { authTagLength: 16 });\n  decipher.setAAD(Buffer.from(parts[0], 'ascii'));\n  decipher.setAuthTag(tag);\n  const plaintext = Buffer.concat([decipher.update(ciphertext), decipher.final()]);\n  const payload = JSON.parse(plaintext.toString('utf8'));\n  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) throw new Error('Invalid payload');\n  return payload;\n}\n\nfunction createGatewayRequest(target, path, query) {\n  const issuedAt = Date.now();\n  return { requestId: crypto.randomUUID(), issuedAt, expiresAt: issuedAt + TTL, target, path, query };\n}\n\nfunction validateGatewayRequest(request, now = Date.now()) {\n  if (typeof request?.requestId !== 'string' ||\n      !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(request.requestId) ||\n      !Number.isSafeInteger(request.issuedAt) || !Number.isSafeInteger(request.expiresAt) ||\n      request.expiresAt !== request.issuedAt + TTL ||\n      request.issuedAt > now + SKEW || now > request.expiresAt) {\n    throw new Error('Expired or invalid request');\n  }\n}\n\nfunction validateGatewayResponse(response, requestId) {\n  if (response?.requestId !== requestId || !Number.isInteger(response.statusCode) ||\n      response.statusCode < 200 || response.statusCode > 599 ||\n      !Object.prototype.hasOwnProperty.call(response, 'payload')) {\n    throw new Error('Unbound or invalid response');\n  }\n  return response;\n}\n\n\ntry {\n  const origin = $('Autenticar e validar').first().json;\n  if (!origin.authorized || !origin.requestId) throw new Error('Unauthorized execution');\n  let statusCode;\n  let payload;\n  let retryAfter;\n  if (!origin.valid) {\n    statusCode = origin.statusCode;\n    payload = origin.payload;\n  } else {\n    statusCode = Number($json.statusCode);\n    payload = $json.body;\n    if (!Number.isInteger(statusCode) || statusCode < 200 || statusCode > 599) {\n      statusCode = 502;\n      payload = {error: 'FLASH_UPSTREAM_UNAVAILABLE'};\n    } else if (payload === undefined || payload === null || payload === '') {\n      payload = {};\n    } else if (typeof payload === 'string') {\n      try {\n        payload = JSON.parse(payload);\n      } catch {\n        statusCode = 502;\n        payload = {error: 'FLASH_UPSTREAM_INVALID_JSON'};\n      }\n    }\n    retryAfter = Number($json.headers?.['retry-after']);\n  }\n  const response = {requestId: origin.requestId, statusCode, payload};\n  if (Number.isFinite(retryAfter) && retryAfter > 0) response.retryAfter = Math.min(retryAfter, 10);\n  let jwe;\n  try {\n    jwe = sealGatewayMessage(secret, 'response', response);\n  } catch {\n    jwe = sealGatewayMessage(secret, 'response', {\n      requestId: origin.requestId, statusCode: 502, payload: {error: 'FLASH_GATEWAY_RESPONSE_TOO_LARGE'},\n    });\n  }\n  return [{json: {statusCode: 200, body: {jwe}}}];\n} catch {\n  return [{json: {statusCode: 503, body: {error: 'FLASH_GATEWAY_UNAVAILABLE'}}}];\n}\n"
+      },
+      "id": "c761ca2f-8d64-45ad-a620-000000000006",
+      "name": "Cifrar resposta",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1200,
+        -100
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ $json.body }}",
+        "options": {
+          "responseCode": "={{ $json.statusCode }}",
+          "responseHeaders": {
+            "entries": [
+              {
+                "name": "Cache-Control",
+                "value": "no-store"
+              },
+              {
+                "name": "X-Content-Type-Options",
+                "value": "nosniff"
+              }
+            ]
+          },
+          "enableStreaming": false
+        }
+      },
+      "id": "c761ca2f-8d64-45ad-a620-000000000007",
+      "name": "Responder envelope JWE",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.5,
+      "position": [
+        1440,
+        -100
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ $json.body }}",
+        "options": {
+          "responseCode": "={{ $json.statusCode }}",
+          "responseHeaders": {
+            "entries": [
+              {
+                "name": "Cache-Control",
+                "value": "no-store"
+              },
+              {
+                "name": "X-Content-Type-Options",
+                "value": "nosniff"
+              }
+            ]
+          },
+          "enableStreaming": false
+        }
+      },
+      "id": "c761ca2f-8d64-45ad-a620-000000000008",
+      "name": "Rejeitar sem expor dados",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.5,
+      "position": [
+        720,
+        200
+      ]
+    }
+  ],
+  "pinData": {},
+  "connections": {
+    "Webhook cifrado": {
+      "main": [
+        [
+          {
+            "node": "Autenticar e validar",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Autenticar e validar": {
+      "main": [
+        [
+          {
+            "node": "Autenticado?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Autenticado?": {
+      "main": [
+        [
+          {
+            "node": "Endpoint permitido?",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Rejeitar sem expor dados",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Endpoint permitido?": {
+      "main": [
+        [
+          {
+            "node": "Flash API",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Cifrar resposta",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Flash API": {
+      "main": [
+        [
+          {
+            "node": "Cifrar resposta",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Cifrar resposta": {
+      "main": [
+        [
+          {
+            "node": "Responder envelope JWE",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "saveDataErrorExecution": "none",
+    "saveDataSuccessExecution": "none",
+    "saveManualExecutions": false,
+    "saveExecutionProgress": false
+  },
+  "versionId": "c761ca2f-8d64-45ad-a620-000000000102",
+  "tags": []
+}
