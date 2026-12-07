@@ -1,84 +1,70 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-
 import { flashGet, getFlashConfigurationError } from './flash.js';
+import { sealGatewayMessage, openGatewayMessage, createGatewayRequest, validateGatewayRequest, validateGatewayResponse } from './flashGatewayCrypto.js';
 
-const FLASH_CORE_BASE_URL = 'https://api.flashapp.services/core/v1/';
-const ENV_NAMES = ['FLASH_GATEWAY_URL', 'FLASH_GATEWAY_TOKEN', 'FLASH_API_KEY'];
+const BASE = 'https://api.flashapp.services/core/v1/';
+const KEY = 'ab'.repeat(32);
+const names = ['FLASH_GATEWAY_URL', 'FLASH_GATEWAY_KEY', 'FLASH_GATEWAY_TOKEN', 'FLASH_API_KEY'];
 
-const snapshotEnv = () => Object.fromEntries(ENV_NAMES.map((name) => [name, process.env[name]]));
-
-const restoreEnv = (snapshot) => {
-  ENV_NAMES.forEach((name) => {
-    if (snapshot[name] === undefined) delete process.env[name];
-    else process.env[name] = snapshot[name];
-  });
-};
-
-test('flashGet usa o gateway n8n sem expor a chave Flash', async () => {
-  const env = snapshotEnv();
-  const originalFetch = global.fetch;
-
-  process.env.FLASH_GATEWAY_URL = 'https://n8n.example.com/webhook/flash-api-gateway';
-  process.env.FLASH_GATEWAY_TOKEN = 'gateway-secret';
-  process.env.FLASH_API_KEY = 'legacy-key-must-not-leak';
-
-  let calls = 0;
-  global.fetch = async (input, init = {}) => {
-    calls += 1;
-    assert.equal(String(input), process.env.FLASH_GATEWAY_URL);
-    assert.equal(init.method, 'POST');
-    assert.equal(init.headers.Authorization, 'Bearer gateway-secret');
-    assert.equal(init.headers['x-flash-auth'], undefined);
-
-    const body = JSON.parse(init.body);
-    assert.deepEqual(body, {
-      target: 'core',
-      path: 'employees',
-      query: {
-        page: '2',
-        limit: '100',
-        companyId: 'company-123',
-      },
-    });
-    assert.equal(JSON.stringify(init).includes('legacy-key-must-not-leak'), false);
-
-    return new Response(JSON.stringify({ records: [] }), {
-      status: 200,
-      headers: { 'content-type': 'application/json' },
-    });
-  };
-
-  try {
-    const payload = await flashGet(FLASH_CORE_BASE_URL, '/employees', {
-      page: 2,
-      limit: 100,
-      companyId: 'company-123',
-      ignored: null,
-    });
-
-    assert.deepEqual(payload, { records: [] });
-    assert.equal(calls, 1);
-    assert.equal(getFlashConfigurationError(), null);
-  } finally {
-    global.fetch = originalFetch;
-    restoreEnv(env);
-  }
+test('JWE autenticado: direção, adulteração, chave e validade', () => {
+  const request = createGatewayRequest('core', 'employees', { page: '1', companyId: 'empresa-teste' });
+  const jwe = sealGatewayMessage(KEY, 'request', request);
+  assert.deepEqual(openGatewayMessage(KEY, 'request', jwe), request);
+  assert.notEqual(sealGatewayMessage(KEY, 'request', request), jwe);
+  assert.throws(() => openGatewayMessage(KEY, 'response', jwe));
+  assert.throws(() => openGatewayMessage('cd'.repeat(32), 'request', jwe));
+  const parts = jwe.split('.');
+  parts[3] = (parts[3][0] === 'A' ? 'B' : 'A') + parts[3].slice(1);
+  assert.throws(() => openGatewayMessage(KEY, 'request', parts.join('.')));
+  validateGatewayRequest(request, request.issuedAt);
+  assert.throws(() => validateGatewayRequest(request, request.expiresAt + 1));
+  assert.throws(() => validateGatewayResponse({requestId: 'outro', statusCode: 200, payload: {}}, request.requestId));
 });
 
-test('configuração parcial do gateway é recusada mesmo com chave legada', () => {
-  const env = snapshotEnv();
-
-  process.env.FLASH_GATEWAY_URL = 'https://n8n.example.com/webhook/flash-api-gateway';
-  delete process.env.FLASH_GATEWAY_TOKEN;
+test('flashGet envia somente JWE e exige resposta autenticada vinculada à requisição', async () => {
+  const previous = Object.fromEntries(names.map((name) => [name, process.env[name]]));
+  const originalFetch = global.fetch;
+  process.env.FLASH_GATEWAY_URL = 'http://gateway.example.com:8080/webhook/flash-api-gateway-secure';
+  process.env.FLASH_GATEWAY_KEY = KEY;
+  process.env.FLASH_GATEWAY_TOKEN = 'old-bearer';
   process.env.FLASH_API_KEY = 'legacy-key';
-
+  let calls = 0;
+  global.fetch = async (input, init = {}) => {
+    calls++;
+    assert.equal(input, process.env.FLASH_GATEWAY_URL);
+    assert.equal(init.method, 'POST');
+    assert.equal(init.redirect, 'error');
+    assert.equal(init.headers.Authorization, undefined);
+    assert.equal(init.headers['x-flash-auth'], undefined);
+    assert.deepEqual(Object.keys(JSON.parse(init.body)), ['jwe']);
+    assert.ok(!JSON.stringify(init).includes('empresa-teste'));
+    assert.ok(!JSON.stringify(init).includes(KEY));
+    assert.ok(!JSON.stringify(init).includes('legacy-key'));
+    assert.ok(!JSON.stringify(init).includes('old-bearer'));
+    const request = openGatewayMessage(KEY, 'request', JSON.parse(init.body).jwe);
+    assert.equal(request.target, 'core');
+    assert.equal(request.path, 'employees');
+    assert.deepEqual(request.query, { page: '2', limit: '100', companyId: 'empresa-teste' });
+    validateGatewayRequest(request);
+    return new Response(JSON.stringify({ jwe: sealGatewayMessage(KEY, 'response', {
+      requestId: request.requestId, statusCode: 200, payload: { records: [] },
+    }) }), { status: 200 });
+  };
   try {
-    assert.equal(
-      getFlashConfigurationError(),
-      'FLASH_GATEWAY_URL e FLASH_GATEWAY_TOKEN devem ser configuradas juntas.',
-    );
+    assert.equal(getFlashConfigurationError(), null);
+    assert.deepEqual(await flashGet(BASE, 'employees', { page: 2, limit: 100, companyId: 'empresa-teste', ignored: null }), { records: [] });
+    assert.equal(calls, 1);
+    global.fetch = async () => new Response(JSON.stringify({ records: [] }), { status: 200 });
+    await assert.rejects(flashGet(BASE, 'employees'), { code: 'FLASH_GATEWAY_RESPONSE_INVALID' });
+    delete process.env.FLASH_GATEWAY_KEY;
+    assert.ok(getFlashConfigurationError());
+    await assert.rejects(flashGet(BASE, 'employees'), { code: 'FLASH_CONFIGURATION_ERROR' });
   } finally {
-    restoreEnv(env);
+    global.fetch = originalFetch;
+    for (const name of names) {
+      if (previous[name] === undefined) delete process.env[name];
+      else process.env[name] = previous[name];
+    }
   }
 });
