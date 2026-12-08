@@ -10,6 +10,7 @@ import {
 } from './_lib/flash.js';
 import { getFlashCompanies } from './_lib/flashCompanies.js';
 import { mapConcurrent } from './_lib/structureSyncConcurrency.js';
+import { clearedProgress, readStructureSyncSettings, recoverExpiredStructureLock } from './_lib/structureSyncLock.js';
 
 const VALID_TARGETS = new Set(['employees', 'departments', 'schedules', 'all']);
 const FLASH_ATTENDANCE_BASE_URL = 'https://api.flashapp.services/time-and-attendance/v1/';
@@ -691,25 +692,21 @@ export default async function handler(req, res) {
 
     stage = 'controle da sincronização automática';
     const runningStartedAt = new Date().toISOString();
-    const staleRunBefore = new Date(Date.now() - 4 * 60 * 60 * 1000).toISOString();
-    const claimLock = (staleLock = false) => {
-      let query = supabase
-        .from('flash_structure_sync_settings')
-        .update({ is_running: true, running_started_at: runningStartedAt })
-        .eq('id', 1)
-        .eq('is_enabled', false);
-      query = staleLock
-        ? query.eq('is_running', true).lt('running_started_at', staleRunBefore)
-        : query.eq('is_running', false);
-      return query.select('id').maybeSingle();
-    };
+    const claimLock = () => supabase
+      .from('flash_structure_sync_settings')
+      .update({ is_running: true, running_started_at: runningStartedAt, ...clearedProgress, updated_at: runningStartedAt })
+      .eq('id', 1).eq('is_enabled', false).eq('is_running', false)
+      .select('id').maybeSingle();
 
     let { data: claim, error: claimError } = await claimLock();
     if (claimError) throw claimError;
     if (!claim) {
-      const staleClaim = await claimLock(true);
-      if (staleClaim.error) throw staleClaim.error;
-      claim = staleClaim.data;
+      const state = await recoverExpiredStructureLock(supabase, await readStructureSyncSettings(supabase));
+      if (!state.is_running && !state.is_enabled) {
+        const retry = await claimLock();
+        if (retry.error) throw retry.error;
+        claim = retry.data;
+      }
     }
     if (!claim) return res.status(409).json({ error: 'A sincronização automática está ativa ou outra sincronização já está em andamento.' });
 
@@ -785,7 +782,7 @@ export default async function handler(req, res) {
 
     const finishedAt = new Date().toISOString();
     const { error: unlockError } = await supabase.from('flash_structure_sync_settings')
-      .update({ is_running: false, running_started_at: null }).eq('id', 1).eq('running_started_at', lockStartedAt);
+      .update({ is_running: false, running_started_at: null, ...clearedProgress, updated_at: new Date().toISOString() }).eq('id', 1).eq('running_started_at', lockStartedAt);
     if (unlockError) throw unlockError;
     lockStartedAt = null;
     return res.status(200).json({
@@ -823,7 +820,7 @@ export default async function handler(req, res) {
 
     if (supabase && lockStartedAt) {
       const { error: unlockError } = await supabase.from('flash_structure_sync_settings')
-        .update({ is_running: false, running_started_at: null }).eq('id', 1).eq('running_started_at', lockStartedAt);
+        .update({ is_running: false, running_started_at: null, ...clearedProgress, updated_at: new Date().toISOString() }).eq('id', 1).eq('running_started_at', lockStartedAt);
       if (!unlockError) lockStartedAt = null;
     }
 
@@ -838,7 +835,7 @@ export default async function handler(req, res) {
   } finally {
     if (supabase && lockStartedAt) {
       const { error } = await supabase.from('flash_structure_sync_settings')
-        .update({ is_running: false, running_started_at: null }).eq('id', 1).eq('running_started_at', lockStartedAt);
+        .update({ is_running: false, running_started_at: null, ...clearedProgress, updated_at: new Date().toISOString() }).eq('id', 1).eq('running_started_at', lockStartedAt);
       if (error) console.error('Falha ao liberar bloqueio da sincronização Flash:', error.message);
     }
   }

@@ -60,11 +60,10 @@ const AUTO_SYNC_TARGET_LABELS = {
   schedules: 'Horários',
 };
 
-const isRecentRunning = (run) => {
-  if (run?.status !== 'running') return false;
-  const value = run.progress_updated_at || run.started_at;
-  if (!value) return false;
-  return Date.now() - new Date(value).getTime() < 10 * 60 * 1000;
+// Um histórico em "running" não prova que o backend ainda está executando.
+const isRunForLock = (run, settings) => {
+  if (!settings.is_running || settings.is_enabled || !settings.running_started_at || run?.status !== 'running') return false;
+  return Date.parse(run.started_at) >= Date.parse(settings.running_started_at);
 };
 
 const SyncStage = ({ company, target, run, activeSync, dateTime }) => {
@@ -72,8 +71,9 @@ const SyncStage = ({ company, target, run, activeSync, dateTime }) => {
   const targetMeta = FLASH_SYNC_TARGETS[target];
   const Icon = meta.icon;
   const isThisActive = activeSync?.companyKey === company.key && activeSync?.target === target;
-  const liveRun = isRecentRunning(run) ? run : null;
-  const running = isThisActive || Boolean(liveRun);
+  const liveRun = isThisActive && activeSync.runId === run?.id && run?.status === 'running' ? run : null;
+  const running = isThisActive;
+  const interrupted = run?.status === 'running' && !running;
   const failed = run?.status === 'failed' && !running;
   const completed = run?.status === 'completed';
   const processed = Number(liveRun?.current_company_employees_processed || 0);
@@ -114,6 +114,8 @@ const SyncStage = ({ company, target, run, activeSync, dateTime }) => {
             <span className="font-semibold text-red-600 dark:text-red-300">Última tentativa falhou</span>
             <p className="mt-1 line-clamp-2 text-red-500/90 dark:text-red-300/80">{run?.error_message || 'Falha não detalhada.'}</p>
           </div>
+        ) : interrupted ? (
+          <span className="text-amber-700 dark:text-amber-300">Última execução não confirmada.</span>
         ) : completed ? (
           <div className="flex items-center justify-between gap-3">
             <div>
@@ -181,11 +183,13 @@ const Configuracoes = () => {
         setSettings(loaded);
         setLatestImport(importRun);
         setSyncRuns(runs);
-        const running = runs.find((run) => run.company_key && run.sync_target && isRecentRunning(run));
-        if (running) setActiveSync((current) => current || { companyKey: running.company_key, target: running.sync_target, owned: false });
       })
       .catch((error) => toast({ title: 'Erro ao carregar configurações', description: error.message, variant: 'destructive' }));
   }, [user]);
+
+  const manualRunning = autoSync.is_running && !autoSync.is_enabled;
+  const automaticRunning = autoSync.is_running && autoSync.is_enabled;
+  const shouldPoll = Boolean(activeSync) || autoSync.is_running;
 
   useEffect(() => {
     if (!user) return undefined;
@@ -200,47 +204,45 @@ const Configuracoes = () => {
         }
       } catch (error) {
         if (!cancelled) {
-          setAutoSyncLoaded(true);
+          setAutoSyncLoaded(false);
           if (showError) toast({ title: 'Erro ao carregar sincronização automática', description: error.message, variant: 'destructive' });
         }
       }
     };
 
     refreshAutoSync(true);
-    const timer = window.setInterval(() => refreshAutoSync(), autoSync.is_running ? 3000 : 30000);
+    const timer = window.setInterval(() => refreshAutoSync(), shouldPoll ? 3000 : 30000);
     return () => {
       cancelled = true;
       window.clearInterval(timer);
     };
-  }, [user, toast, autoSync.is_running]);
+  }, [user, toast, shouldPoll]);
 
+  // Após recarregar a página, acompanha o bloqueio do servidor, não
+  // um estado local salvo por uma execução antiga.
   useEffect(() => {
-    if (!user || !activeSync) return undefined;
-
+    if (!user) return undefined;
     let cancelled = false;
     const refresh = async () => {
       try {
         const rows = await fetchStructureSyncRuns(user.id);
-        if (cancelled) return;
-        setSyncRuns(rows);
-        const current = rows.find((run) => run.company_key === activeSync.companyKey && isRecentRunning(run));
-        setActiveSync((previous) => {
-          if (!previous || previous.companyKey !== activeSync.companyKey) return previous;
-          if (current && previous.target !== current.sync_target) return { ...previous, target: current.sync_target };
-          if (!current && !previous.owned && !autoSync.is_running) return null;
-          return previous;
-        });
+        if (!cancelled) setSyncRuns(rows);
       } catch (error) {
         console.error('[Sincronização Flash] Falha ao consultar progresso:', error);
       }
     };
-
-    const timer = window.setInterval(refresh, 1000);
+    refresh();
+    const timer = shouldPoll ? window.setInterval(refresh, 2000) : null;
     return () => {
       cancelled = true;
-      window.clearInterval(timer);
+      if (timer) window.clearInterval(timer);
     };
-  }, [user, activeSync, autoSync.is_running]);
+  }, [user, shouldPoll]);
+
+  const serverRun = syncRuns.find((run) => run.company_key && run.sync_target && isRunForLock(run, autoSync));
+  const displaySync = serverRun
+    ? { companyKey: serverRun.company_key, target: serverRun.sync_target, runId: serverRun.id }
+    : activeSync;
 
   const latestRuns = useMemo(() => {
     const map = new Map();
@@ -283,8 +285,8 @@ const Configuracoes = () => {
   };
 
   const handleSync = async (company) => {
-    if (!user || activeSync || autoSync.is_enabled || autoSync.is_running) return;
-    setActiveSync({ companyKey: company.key, target: 'departments', owned: true });
+    if (!user || !autoSyncLoaded || profile?.role !== 'admin' || activeSync || autoSync.is_enabled || autoSync.is_running) return;
+    setActiveSync({ companyKey: company.key, target: 'departments' });
     try {
       const result = await syncFlashStructure(company.key, 'all');
       await loadSyncRuns().catch(() => null);
@@ -297,8 +299,8 @@ const Configuracoes = () => {
       await loadSyncRuns().catch(() => null);
       toast({ title: `Falha em ${company.name}`, description: error.message, variant: 'destructive' });
     } finally {
+      try { setAutoSync(await fetchFlashStructureAutoSyncSettings()); } catch { setAutoSyncLoaded(false); }
       setActiveSync(null);
-      try { setAutoSync(await fetchFlashStructureAutoSyncSettings()); } catch { /* polling atualiza novamente */ }
     }
   };
 
@@ -435,7 +437,7 @@ const Configuracoes = () => {
                     <span className={`h-5 w-5 rounded-full bg-white shadow-sm transition-transform ${autoSync.is_enabled ? 'translate-x-5' : 'translate-x-0'}`} />
                   </button>
                   <span className={`text-sm font-semibold ${autoSync.is_enabled ? 'text-[#2f8f17] dark:text-emerald-300' : 'text-slate-500 dark:text-slate-400'}`}>
-                    {autoSyncSaving ? 'Salvando...' : autoSync.is_running ? 'Sincronizando...' : autoSync.is_enabled ? 'Ativa' : 'Inativa'}
+                    {!autoSyncLoaded ? 'Consultando...' : autoSyncSaving ? 'Salvando...' : automaticRunning ? 'Sincronizando...' : autoSync.is_enabled ? 'Ativa' : 'Inativa'}
                   </span>
                   <span className="hidden h-6 w-px bg-slate-300 dark:bg-slate-700 sm:block" />
                   <span className="text-xs text-slate-600 dark:text-slate-300">Última atualização: {autoSyncDateTime(autoSync.last_updated_at)}</span>
@@ -449,7 +451,14 @@ const Configuracoes = () => {
                 </p>
               </div>
 
-              {autoSync.is_running && autoSync.progress_company_name && (
+              {(manualRunning || activeSync) && (
+                <div role="status" className="mt-4 rounded-xl border border-[#cfe8bf] bg-white/80 px-4 py-3 text-sm text-[#173c2c] dark:border-emerald-900/60 dark:bg-slate-950/60 dark:text-slate-100">
+                  <strong>Sincronização manual em andamento.</strong>{' '}
+                  {displaySync ? `${FLASH_COMPANY_CATALOG.find((company) => company.key === displaySync.companyKey)?.name || ''} — ${AUTO_SYNC_TARGET_LABELS[displaySync.target] || 'Preparando'}` : 'Aguardando o andamento da execução no servidor.'}
+                </div>
+              )}
+
+              {automaticRunning && autoSync.progress_company_name && (
                 <div className="mt-4 rounded-xl border border-[#cfe8bf] bg-white/80 px-4 py-3 dark:border-emerald-900/60 dark:bg-slate-950/60">
                   <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 text-sm">
                     <span className="font-semibold text-[#173c2c] dark:text-slate-100">
@@ -495,8 +504,8 @@ const Configuracoes = () => {
                       disabled={syncBlocked}
                       className="inline-flex h-11 items-center justify-center gap-2 rounded-xl bg-[#57D100] px-4 text-sm font-semibold text-[#064E2C] transition hover:bg-[#48b800] disabled:cursor-not-allowed disabled:opacity-50"
                     >
-                      <RefreshCw className={`h-4 w-4 ${activeSync?.companyKey === company.key ? 'animate-spin' : ''}`} />
-                      {activeSync?.companyKey === company.key ? 'Sincronizando empresa...' : 'Sincronizar empresa'}
+                      <RefreshCw className={`h-4 w-4 ${displaySync?.companyKey === company.key ? 'animate-spin' : ''}`} />
+                      {displaySync?.companyKey === company.key ? 'Sincronizando empresa...' : 'Sincronizar empresa'}
                     </button>
                   </div>
 
@@ -507,7 +516,7 @@ const Configuracoes = () => {
                         company={company}
                         target={target}
                         run={latestRuns.get(syncKey(company.key, target))}
-                        activeSync={activeSync}
+                        activeSync={displaySync}
                         dateTime={dateTime}
                       />
                     ))}

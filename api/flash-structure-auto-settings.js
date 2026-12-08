@@ -1,6 +1,7 @@
 import { createClient } from '@supabase/supabase-js';
 import { getFlashConfigurationError } from './_lib/flash.js';
 import { getFlashCompanies } from './_lib/flashCompanies.js';
+import { clearedProgress, readStructureSyncSettings, recoverExpiredStructureLock } from './_lib/structureSyncLock.js';
 
 const getServerClient = () => {
   const url = process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL;
@@ -52,26 +53,11 @@ export default async function handler(req, res) {
     if (!user) return;
 
     if (req.method === 'GET') {
-      const { data, error } = await supabase
-        .from('flash_structure_sync_settings')
-        .select('is_enabled,is_running,last_updated_at,running_started_at,progress_company_name,progress_target,progress_current,progress_total,progress_unit')
-        .eq('id', 1)
-        .single();
-      if (error) throw error;
-      const staleRun = data.is_running && data.running_started_at
-        && Date.now() - new Date(data.running_started_at).getTime() > 4 * 60 * 60 * 1000;
-      if (staleRun) {
-        await supabase
-          .from('flash_structure_sync_settings')
-          .update({ is_running: false, running_started_at: null })
-          .eq('id', 1)
-          .eq('running_started_at', data.running_started_at);
-        data.is_running = false;
-        data.running_started_at = null;
-      }
+      const data = await recoverExpiredStructureLock(supabase, await readStructureSyncSettings(supabase));
       const status = {
         is_enabled: data.is_enabled,
         is_running: data.is_running,
+        running_started_at: data.running_started_at,
         last_updated_at: data.last_updated_at,
         progress_company_name: data.progress_company_name,
         progress_target: data.progress_target,
@@ -94,24 +80,21 @@ export default async function handler(req, res) {
       }
     }
 
-    const staleRunBefore = new Date(Date.now() - 4 * 60 * 60 * 1000).toISOString();
-    const updateSettings = (staleRun = false) => {
-      let query = supabase
-        .from('flash_structure_sync_settings')
-        .update({ is_enabled: enabled, is_running: false, running_started_at: null, updated_at: new Date().toISOString() })
-        .eq('id', 1);
-      query = staleRun
-        ? query.eq('is_running', true).lt('running_started_at', staleRunBefore)
-        : query.eq('is_running', false);
-      return query.select('is_enabled,is_running,last_updated_at,running_started_at').maybeSingle();
-    };
+    const updateSettings = () => supabase
+      .from('flash_structure_sync_settings')
+      .update({ is_enabled: enabled, is_running: false, running_started_at: null, ...clearedProgress, updated_at: new Date().toISOString() })
+      .eq('id', 1).eq('is_running', false)
+      .select('is_enabled,is_running,last_updated_at,running_started_at').maybeSingle();
 
     let { data, error } = await updateSettings();
     if (error) throw error;
     if (!data) {
-      const staleUpdate = await updateSettings(true);
-      if (staleUpdate.error) throw staleUpdate.error;
-      data = staleUpdate.data;
+      const state = await recoverExpiredStructureLock(supabase, await readStructureSyncSettings(supabase));
+      if (!state.is_running) {
+        const retry = await updateSettings();
+        if (retry.error) throw retry.error;
+        data = retry.data;
+      }
     }
     if (!data) return res.status(409).json({ error: 'Aguarde a sincronização em andamento terminar para alterar essa configuração.' });
     const status = {
