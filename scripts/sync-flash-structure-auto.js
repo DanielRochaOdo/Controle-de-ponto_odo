@@ -2,6 +2,7 @@ import { createClient } from '@supabase/supabase-js';
 import { getFlashConfigurationError } from '../api/_lib/flash.js';
 import { getFlashCompanies } from '../api/_lib/flashCompanies.js';
 import { syncFlashStructureCompany } from '../api/sync-flash-structure.js';
+import { runManualCompanySync } from './sync-flash-structure-manual.js';
 
 const TIME_ZONE = 'America/Fortaleza';
 const LOCK_TIMEOUT_MS = 4 * 60 * 60 * 1000;
@@ -26,6 +27,11 @@ const dateKeyInFortaleza = (date) => {
 
 async function main() {
   const supabase = getServerClient();
+  const manualRunId = process.env.FLASH_MANUAL_RUN_ID;
+  if (manualRunId) {
+    await runManualCompanySync(supabase, manualRunId);
+    return;
+  }
   const { data: settings, error: settingsError } = await supabase
     .from('flash_structure_sync_settings')
     .select('is_enabled,last_updated_at')

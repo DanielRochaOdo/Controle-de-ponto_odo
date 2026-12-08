@@ -1,3 +1,5 @@
+import { MANUAL_QUEUED, MANUAL_RUNNING, MANUAL_QUEUE_TIMEOUT_MS } from './structureSyncJob.js';
+
 // Hobby Vercel: uma função Node.js pode durar até 300 s.
 // Margem adicional de um minuto antes de recuperar uma execução manual.
 export const MANUAL_LOCK_TIMEOUT_MS = 6 * 60 * 1000;
@@ -13,7 +15,9 @@ export function isExpiredStructureLock(settings, now = Date.now()) {
   if (!settings?.is_running || !settings.running_started_at) return false;
   const started = Date.parse(settings.running_started_at);
   if (!Number.isFinite(started)) return false;
-  const limit = settings.is_enabled ? AUTO_LOCK_TIMEOUT_MS : MANUAL_LOCK_TIMEOUT_MS;
+  const limit = settings.is_enabled || settings.progress_target === MANUAL_RUNNING
+    ? AUTO_LOCK_TIMEOUT_MS
+    : settings.progress_target === MANUAL_QUEUED ? MANUAL_QUEUE_TIMEOUT_MS : MANUAL_LOCK_TIMEOUT_MS;
   return now - started >= limit;
 }
 
@@ -29,21 +33,30 @@ export async function recoverExpiredStructureLock(supabase, settings, now = Date
 
   // Compare-and-set: não liberar o bloqueio de uma execução diferente.
   const finishedAt = new Date(now).toISOString();
-  const { data, error } = await supabase.from('flash_structure_sync_settings')
+  const query = supabase.from('flash_structure_sync_settings')
     .update({ is_running: false, running_started_at: null, ...clearedProgress, updated_at: finishedAt })
     .eq('id', 1).eq('is_running', true).eq('is_enabled', settings.is_enabled)
-    .eq('running_started_at', settings.running_started_at)
-    .select('id').maybeSingle();
+    .eq('running_started_at', settings.running_started_at);
+  // O runner pode mudar de 'queued' para 'running' entre leitura e recuperação.
+  // Não liberar um job que acabou de iniciar.
+  const guarded = settings.progress_target == null
+    ? query.is('progress_target', null)
+    : query.eq('progress_target', settings.progress_target);
+  const { data, error } = await guarded.select('id').maybeSingle();
   if (error) throw error;
 
   if (data && !settings.is_enabled) {
     // Apenas históricos da execução expirada; uma nova execução não entra
     // neste intervalo (mesmo que adquira o bloqueio logo após a liberação).
-    const end = new Date(Date.parse(settings.running_started_at) + MANUAL_LOCK_TIMEOUT_MS - 1000).toISOString();
+    const timeout = settings.progress_target === MANUAL_RUNNING ? AUTO_LOCK_TIMEOUT_MS
+      : settings.progress_target === MANUAL_QUEUED ? MANUAL_QUEUE_TIMEOUT_MS : MANUAL_LOCK_TIMEOUT_MS;
+    const end = new Date(Date.parse(settings.running_started_at) + timeout - 1000).toISOString();
     const { error: historyError } = await supabase.from('flash_structure_sync_runs')
       .update({
         status: 'failed', current_stage: 'Execução interrompida: tempo limite',
-        error_message: 'A execução anterior ultrapassou o tempo limite. Execute a sincronização novamente.',
+        error_message: settings.progress_target === MANUAL_QUEUED
+          ? 'O GitHub Actions não iniciou a execução no prazo. Verifique o workflow e tente novamente.'
+          : 'A execução anterior ultrapassou o tempo limite. Execute a sincronização novamente.',
         finished_at: finishedAt, progress_updated_at: finishedAt,
       })
       .eq('status', 'running').gte('started_at', settings.running_started_at).lte('started_at', end);

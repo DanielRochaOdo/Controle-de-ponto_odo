@@ -2,6 +2,11 @@ name: Sincronização automática da Estrutura Flash
 
 on:
   workflow_dispatch:
+    inputs:
+      manual_run_id:
+        description: 'ID de uma solicitação manual reservada pelo Sistema de Ponto (vazio = rotina automática)'
+        required: false
+        type: string
   schedule:
     - cron: '17 7,9,11,13,15 * * 1-5'
       timezone: America/Fortaleza
@@ -10,12 +15,13 @@ permissions:
   contents: read
 
 concurrency:
-  group: flash-structure-auto-sync
+  group: flash-structure-${{ inputs.manual_run_id && 'manual' || 'auto' }}-sync
   cancel-in-progress: false
 
 jobs:
   sync:
     name: Sincronizar empresas Flash
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 180
     steps:
@@ -34,6 +40,7 @@ jobs:
       - name: Sincronizar toda a estrutura
         run: node scripts/sync-flash-structure-auto.js
         env:
+          FLASH_MANUAL_RUN_ID: ${{ inputs.manual_run_id || '' }}
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
           FLASH_GATEWAY_URL: ${{ secrets.FLASH_GATEWAY_URL }}

@@ -11,6 +11,7 @@ import {
 import { getFlashCompanies } from './_lib/flashCompanies.js';
 import { mapConcurrent } from './_lib/structureSyncConcurrency.js';
 import { clearedProgress, readStructureSyncSettings, recoverExpiredStructureLock } from './_lib/structureSyncLock.js';
+import { MANUAL_JOB_TARGET, MANUAL_QUEUED, dispatchManualStructureJob } from './_lib/structureSyncJob.js';
 
 const VALID_TARGETS = new Set(['employees', 'departments', 'schedules', 'all']);
 const FLASH_ATTENDANCE_BASE_URL = 'https://api.flashapp.services/time-and-attendance/v1/';
@@ -273,13 +274,14 @@ const allocationDedupKey = (allocation) => {
   ].join(':');
 };
 
-async function loadScheduleAllocations(company, employees, windows, onProgress) {
+async function loadScheduleAllocations(company, employees, windows, onProgress, onBatch) {
   let allocationsFound = 0;
   let warningCount = 0;
   let externalIdFallbacks = 0;
   let monthQueries = 0;
   let emptyMonths = 0;
   const concurrency = 5;
+  let pendingRows = [];
 
   // Mantém o limite de cinco consultas simultâneas, sem esperar o
   // funcionário mais lento de um lote para começar o próximo.
@@ -315,7 +317,10 @@ async function loadScheduleAllocations(company, employees, windows, onProgress) 
     externalIdFallbacks += result.fallbackCount;
     monthQueries += result.checkedMonths;
     emptyMonths += result.emptyMonths;
+    pendingRows.push(...result.rows);
     if (processed % concurrency === 0 || processed === employees.length) {
+      if (onBatch) await onBatch(pendingRows);
+      pendingRows = [];
       await onProgress({
         processed, total: employees.length, allocationsFound,
         warnings: warningCount, externalIdFallbacks, monthQueries, emptyMonths,
@@ -499,28 +504,6 @@ async function syncSchedules({ supabase, userId, company, runId, syncedAt, onPro
     current_company_employees_processed: 0,
   });
 
-  const {
-    allocations,
-    warnings,
-    externalIdFallbacks,
-    monthQueries,
-    emptyMonths,
-  } = await loadScheduleAllocations(
-    company,
-    employees,
-    windows,
-    async ({ processed, total, allocationsFound, warnings: warningCount }) => {
-      await onProgress?.({ target: 'schedules', current: processed, total, unit: 'funcionários' });
-      await updateRun(supabase, runId, {
-        current_stage: `Consultando horários mês a mês desde jan/2026 (${windows.length} competências)`,
-        current_company_employees_total: total,
-        current_company_employees_processed: processed,
-        allocations_processed: allocationsFound,
-        warning_count: warningCount,
-      });
-    },
-  );
-
   const employeesById = new Map(employees.map((employee) => [String(employee.flash_employee_id), employee]));
   const employeesByExternalId = new Map();
   for (const employee of employees) {
@@ -532,7 +515,7 @@ async function syncSchedules({ supabase, userId, company, runId, syncedAt, onPro
   const employeeExternalIds = new Map(employees.map((employee) => [String(employee.flash_employee_id), employee.external_id]));
   const common = companyFields(company);
 
-  const rows = allocations
+  const toRows = (allocations) => allocations
     .filter((allocation) => allocation?.employeeId || allocation?.externalId)
     .map((allocation) => {
       const allocationEmployeeId = String(allocation.employeeId || '');
@@ -568,13 +551,37 @@ async function syncSchedules({ supabase, userId, company, runId, syncedAt, onPro
       };
     });
 
-  await updateRun(supabase, runId, { current_stage: 'Gravando horários no Supabase' });
-  await upsertChunks(supabase, 'employee_schedule_allocations', rows, 'user_id,source_key');
+  const savedKeys = new Set();
+  const {
+    warnings,
+    externalIdFallbacks,
+    monthQueries,
+    emptyMonths,
+  } = await loadScheduleAllocations(
+    company,
+    employees,
+    windows,
+    async ({ processed, total, allocationsFound, warnings: warningCount }) => {
+      await onProgress?.({ target: 'schedules', current: processed, total, unit: 'funcionários' });
+      await updateRun(supabase, runId, {
+        current_stage: `Consultando horários mês a mês desde jan/2026 (${windows.length} competências)`,
+        current_company_employees_total: total,
+        current_company_employees_processed: processed,
+        allocations_processed: savedKeys.size,
+        warning_count: warningCount,
+      });
+    },
+    async (batch) => {
+      const rows = [...new Map(toRows(batch).map((row) => [row.source_key, row])).values()];
+      await upsertChunks(supabase, 'employee_schedule_allocations', rows, 'user_id,source_key');
+      rows.forEach((row) => savedKeys.add(row.source_key));
+    },
+  );
 
   return {
     employeesProcessed: employees.length,
     departmentsProcessed: 0,
-    allocationsProcessed: rows.length,
+    allocationsProcessed: savedKeys.size,
     warningCount: warnings.length,
     warnings,
     externalIdFallbacks,
@@ -642,6 +649,66 @@ export async function syncFlashStructureCompany({
   };
 }
 
+export async function createStructureRun({ supabase, userId, company, target, runId = crypto.randomUUID(), startedAt = new Date().toISOString(), currentStage = 'Preparando sincronização' }) {
+  const { error: runError } = await supabase.from('flash_structure_sync_runs').insert({
+    id: runId,
+    user_id: userId,
+    status: 'running',
+    flash_company_id: company.id,
+    company_key: company.key,
+    company_name: company.name,
+    company_cnpj: company.cnpj,
+    sync_target: target,
+    companies_total: 1,
+    companies_processed: 0,
+    current_company_index: 1,
+    current_company_name: company.name,
+    current_stage: currentStage,
+    current_company_employees_total: 0,
+    current_company_employees_processed: 0,
+    started_at: startedAt,
+    progress_updated_at: startedAt,
+  });
+  if (runError) throw runError;
+  return runId;
+}
+
+export async function completeStructureRun({ supabase, runId, target, result }) {
+  const finishedAt = new Date().toISOString();
+  const firstWarning = result.warnings?.[0] || null;
+  const errorMessage = result.warningCount
+    ? target === 'schedules'
+      ? `${result.warningCount} consulta(s) mensal(is) tiveram falha ao consultar horário. Primeiro aviso: ${firstWarning?.employeeName || 'colaborador'}${firstWarning?.month ? ` (${firstWarning.month})` : ''} — ${firstWarning?.message || 'falha não detalhada'}${firstWarning?.flashStatus ? ` [Flash HTTP ${firstWarning.flashStatus}]` : ''}`.slice(0, 1000)
+      : `${result.warningCount} aviso(s) de vínculo cadastral.`
+    : null;
+
+  const { error: finishError } = await supabase.from('flash_structure_sync_runs').update({
+    status: 'completed',
+    companies_processed: 1,
+    employees_processed: result.employeesProcessed,
+    departments_processed: result.departmentsProcessed,
+    allocations_processed: result.allocationsProcessed,
+    warning_count: result.warningCount,
+    current_stage: 'Sincronização concluída',
+    current_company_employees_processed: target === 'schedules' ? result.employeesProcessed : 0,
+    progress_updated_at: finishedAt,
+    error_message: errorMessage,
+    finished_at: finishedAt,
+  }).eq('id', runId);
+  if (finishError) throw finishError;
+}
+
+export async function failStructureRun(supabase, runId, message) {
+  if (!runId) return;
+  const finishedAt = new Date().toISOString();
+  const { error } = await supabase.from('flash_structure_sync_runs').update({
+    status: 'failed', current_stage: 'Sincronização interrompida',
+    error_message: String(message || 'Falha na sincronização.').slice(0, 1000),
+    finished_at: finishedAt, progress_updated_at: finishedAt,
+  }).eq('id', runId).eq('status', 'running');
+  if (error) throw error;
+}
+
 export default async function handler(req, res) {
   if (req.method !== 'POST') return res.status(405).json({ error: 'Método não permitido.' });
 
@@ -690,6 +757,10 @@ export default async function handler(req, res) {
       return res.status(403).json({ stage, error: 'Acesso restrito a administradores.' });
     }
 
+    if (target === 'all' && !String(process.env.FLASH_GITHUB_DISPATCH_TOKEN || '').trim()) {
+      return res.status(503).json({ error: 'Configure FLASH_GITHUB_DISPATCH_TOKEN na Vercel para iniciar a sincronização.' });
+    }
+
     stage = 'controle da sincronização automática';
     const runningStartedAt = new Date().toISOString();
     const claimLock = () => supabase
@@ -712,73 +783,51 @@ export default async function handler(req, res) {
 
     lockStartedAt = runningStartedAt;
 
-    const startTarget = async (currentTarget) => {
+    if (target === 'all') {
+      stage = 'solicitação ao GitHub Actions';
       runId = crypto.randomUUID();
-      const startedAt = new Date().toISOString();
-      stage = 'criação do histórico de sincronização';
-      const { error: runError } = await supabase.from('flash_structure_sync_runs').insert({
-        id: runId,
-        user_id: userId,
-        status: 'running',
-        flash_company_id: company.id,
-        company_key: company.key,
-        company_name: company.name,
-        company_cnpj: company.cnpj,
-        sync_target: currentTarget,
-        companies_total: 1,
-        companies_processed: 0,
-        current_company_index: 1,
-        current_company_name: company.name,
-        current_stage: 'Preparando sincronização',
-        current_company_employees_total: 0,
-        current_company_employees_processed: 0,
-        started_at: startedAt,
-        progress_updated_at: startedAt,
+      await createStructureRun({
+        supabase, userId, company, target: MANUAL_JOB_TARGET, runId,
+        startedAt: runningStartedAt, currentStage: 'Aguardando início no GitHub Actions',
       });
-      if (runError) throw runError;
+      const { data: reserved, error: reserveError } = await supabase.from('flash_structure_sync_settings')
+        .update({
+          progress_company_name: company.name, progress_target: MANUAL_QUEUED,
+          progress_unit: runId, updated_at: new Date().toISOString(),
+        })
+        .eq('id', 1).eq('is_running', true).eq('is_enabled', false)
+        .eq('running_started_at', lockStartedAt).select('id').maybeSingle();
+      if (reserveError) throw reserveError;
+      if (!reserved) throw new Error('Não foi possível reservar o processamento da empresa.');
+      const dispatch = await dispatchManualStructureJob(process.env.FLASH_GITHUB_DISPATCH_TOKEN, runId);
+      // A partir daqui, somente o runner ou a recuperação de job expirado
+      // pode liberar o bloqueio. A resposta da Vercel não espera a Flash.
+      const jobId = runId;
+      lockStartedAt = null;
+      runId = null;
+      return res.status(202).json({
+        success: true, queued: true, dispatchConfirmed: dispatch.confirmed,
+        syncRunId: jobId, companyKey: company.key, companyName: company.name, target,
+      });
+    }
 
+    const startTarget = async (currentTarget) => {
+      stage = 'criação do histórico de sincronização';
+      runId = crypto.randomUUID();
+      await createStructureRun({ supabase, userId, company, target: currentTarget, runId });
       stage = `${currentTarget} - ${company.name}`;
       return runId;
     };
-
     const completeTarget = async (currentTarget, result, currentRunId) => {
-      const finishedAt = new Date().toISOString();
-      const firstWarning = result.warnings?.[0] || null;
-      const errorMessage = result.warningCount
-        ? currentTarget === 'schedules'
-          ? `${result.warningCount} consulta(s) mensal(is) tiveram falha ao consultar horário. Primeiro aviso: ${firstWarning?.employeeName || 'colaborador'}${firstWarning?.month ? ` (${firstWarning.month})` : ''} — ${firstWarning?.message || 'falha não detalhada'}${firstWarning?.flashStatus ? ` [Flash HTTP ${firstWarning.flashStatus}]` : ''}`.slice(0, 1000)
-          : `${result.warningCount} aviso(s) de vínculo cadastral.`
-        : null;
-
-      const { error: finishError } = await supabase.from('flash_structure_sync_runs').update({
-        status: 'completed',
-        companies_processed: 1,
-        employees_processed: result.employeesProcessed,
-        departments_processed: result.departmentsProcessed,
-        allocations_processed: result.allocationsProcessed,
-        warning_count: result.warningCount,
-        current_stage: 'Sincronização concluída',
-        current_company_employees_processed: currentTarget === 'schedules' ? result.employeesProcessed : 0,
-        progress_updated_at: finishedAt,
-        error_message: errorMessage,
-        finished_at: finishedAt,
-      }).eq('id', currentRunId);
-      if (finishError) throw finishError;
+      await completeStructureRun({ supabase, runId: currentRunId, target: currentTarget, result });
       completedTargets.push(currentTarget);
       lastRunId = currentRunId;
       runId = null;
     };
 
-    let result;
-    if (target === 'all') {
-      result = await syncFlashStructureCompany({
-        supabase, userId, company, onTargetStart: startTarget, onTargetComplete: completeTarget,
-      });
-    } else {
-      const currentRunId = await startTarget(target);
-      result = await syncFlashStructureTarget({ supabase, userId, company, target, runId: currentRunId });
-      await completeTarget(target, result, currentRunId);
-    }
+    const currentRunId = await startTarget(target);
+    const result = await syncFlashStructureTarget({ supabase, userId, company, target, runId: currentRunId });
+    await completeTarget(target, result, currentRunId);
 
     const finishedAt = new Date().toISOString();
     const { error: unlockError } = await supabase.from('flash_structure_sync_settings')

@@ -58,6 +58,7 @@ const AUTO_SYNC_TARGET_LABELS = {
   employees: 'Funcionários',
   departments: 'Departamentos',
   schedules: 'Horários',
+  company_job: 'Preparando sincronização',
 };
 
 // Um histórico em "running" não prova que o backend ainda está executando.
@@ -157,6 +158,7 @@ const Configuracoes = () => {
   const [syncRuns, setSyncRuns] = useState([]);
   const [saving, setSaving] = useState(false);
   const [activeSync, setActiveSync] = useState(null);
+  const [pendingJobId, setPendingJobId] = useState(null);
   const [autoSync, setAutoSync] = useState({ is_enabled: false, is_running: false, last_updated_at: null });
   const [autoSyncLoaded, setAutoSyncLoaded] = useState(false);
   const [autoSyncSaving, setAutoSyncSaving] = useState(false);
@@ -189,7 +191,7 @@ const Configuracoes = () => {
 
   const manualRunning = autoSync.is_running && !autoSync.is_enabled;
   const automaticRunning = autoSync.is_running && autoSync.is_enabled;
-  const shouldPoll = Boolean(activeSync) || autoSync.is_running;
+  const shouldPoll = Boolean(activeSync) || Boolean(pendingJobId) || autoSync.is_running;
 
   useEffect(() => {
     if (!user) return undefined;
@@ -239,10 +241,26 @@ const Configuracoes = () => {
     };
   }, [user, shouldPoll]);
 
-  const serverRun = syncRuns.find((run) => run.company_key && run.sync_target && isRunForLock(run, autoSync));
+  const serverRun = syncRuns.find((run) => run.company_key && run.sync_target && run.sync_target !== 'company_job' && isRunForLock(run, autoSync))
+    || syncRuns.find((run) => run.company_key && run.sync_target === 'company_job' && isRunForLock(run, autoSync));
   const displaySync = serverRun
     ? { companyKey: serverRun.company_key, target: serverRun.sync_target, runId: serverRun.id }
     : activeSync;
+
+  useEffect(() => {
+    if (!pendingJobId) return;
+    const job = syncRuns.find((run) => run.id === pendingJobId);
+    if (!job || !['completed', 'failed'].includes(job.status)) return;
+    if (job.status === 'completed') {
+      toast({
+        title: job.warning_count ? `${job.company_name} sincronizada com avisos` : `${job.company_name} sincronizada`,
+        description: `${job.employees_processed} funcionário(s), ${job.departments_processed} departamento(s) e ${job.allocations_processed} alocação(ões). ${job.warning_count || 0} aviso(s).`,
+      });
+    } else {
+      toast({ title: `Falha em ${job.company_name}`, description: job.error_message || 'Consulte o histórico.', variant: 'destructive' });
+    }
+    setPendingJobId(null);
+  }, [pendingJobId, syncRuns, toast]);
 
   const latestRuns = useMemo(() => {
     const map = new Map();
@@ -285,16 +303,14 @@ const Configuracoes = () => {
   };
 
   const handleSync = async (company) => {
-    if (!user || !autoSyncLoaded || profile?.role !== 'admin' || activeSync || autoSync.is_enabled || autoSync.is_running) return;
+    if (!user || !autoSyncLoaded || profile?.role !== 'admin' || activeSync || pendingJobId || autoSync.is_enabled || autoSync.is_running) return;
     setActiveSync({ companyKey: company.key, target: 'departments' });
     try {
       const result = await syncFlashStructure(company.key, 'all');
+      if (!result.queued || !result.syncRunId) throw new Error('A solicitação não retornou um ID de execução. Atualize a página.');
+      setPendingJobId(result.syncRunId);
       await loadSyncRuns().catch(() => null);
-      const warning = result.warningCount ? ` ${result.warningCount} aviso(s); consulte as etapas abaixo.` : '';
-      toast({
-        title: result.warningCount ? `${company.name} sincronizada com avisos` : `${company.name} sincronizada`,
-        description: `${result.employeesProcessed} funcionário(s), ${result.departmentsProcessed} departamento(s) e ${result.allocationsProcessed} alocação(ões) de horário.${warning}`,
-      });
+      toast({ title: result.dispatchConfirmed ? 'Sincronização solicitada' : 'Solicitação em confirmação', description: `${company.name}: acompanhe o progresso aqui. É possível sair da página sem interromper a execução.` });
     } catch (error) {
       await loadSyncRuns().catch(() => null);
       toast({ title: `Falha em ${company.name}`, description: error.message, variant: 'destructive' });
@@ -311,7 +327,7 @@ const Configuracoes = () => {
     : 'Ainda não realizada';
 
   const toggleAutoSync = async () => {
-    if (autoSyncSaving || activeSync || autoSync.is_running || profile?.role !== 'admin') return;
+    if (autoSyncSaving || activeSync || pendingJobId || autoSync.is_running || profile?.role !== 'admin') return;
     setAutoSyncSaving(true);
     try {
       const updated = await updateFlashStructureAutoSync(!autoSync.is_enabled);
@@ -329,7 +345,7 @@ const Configuracoes = () => {
     }
   };
 
-  const syncBlocked = !autoSyncLoaded || autoSync.is_enabled || autoSync.is_running || Boolean(activeSync) || profile?.role !== 'admin';
+  const syncBlocked = !autoSyncLoaded || autoSync.is_enabled || autoSync.is_running || Boolean(activeSync) || Boolean(pendingJobId) || profile?.role !== 'admin';
 
   return (
     <>
@@ -431,7 +447,7 @@ const Configuracoes = () => {
                     aria-checked={autoSync.is_enabled}
                     aria-label="Sincronização automática"
                     onClick={toggleAutoSync}
-                    disabled={!autoSyncLoaded || autoSyncSaving || Boolean(activeSync) || autoSync.is_running || profile?.role !== 'admin'}
+                    disabled={!autoSyncLoaded || autoSyncSaving || Boolean(activeSync) || Boolean(pendingJobId) || autoSync.is_running || profile?.role !== 'admin'}
                     className={`relative inline-flex h-7 w-12 shrink-0 items-center rounded-full p-1 transition disabled:cursor-not-allowed disabled:opacity-60 ${autoSync.is_enabled ? 'bg-[#18b44a]' : 'bg-slate-300 dark:bg-slate-700'}`}
                   >
                     <span className={`h-5 w-5 rounded-full bg-white shadow-sm transition-transform ${autoSync.is_enabled ? 'translate-x-5' : 'translate-x-0'}`} />
@@ -454,7 +470,7 @@ const Configuracoes = () => {
               {(manualRunning || activeSync) && (
                 <div role="status" className="mt-4 rounded-xl border border-[#cfe8bf] bg-white/80 px-4 py-3 text-sm text-[#173c2c] dark:border-emerald-900/60 dark:bg-slate-950/60 dark:text-slate-100">
                   <strong>Sincronização manual em andamento.</strong>{' '}
-                  {displaySync ? `${FLASH_COMPANY_CATALOG.find((company) => company.key === displaySync.companyKey)?.name || ''} — ${AUTO_SYNC_TARGET_LABELS[displaySync.target] || 'Preparando'}` : 'Aguardando o andamento da execução no servidor.'}
+                  {displaySync ? `${FLASH_COMPANY_CATALOG.find((company) => company.key === displaySync.companyKey)?.name || ''} — ${AUTO_SYNC_TARGET_LABELS[displaySync.target] || 'Preparando'}` : autoSync.progress_target === 'manual_queued' ? 'Aguardando início do processamento.' : (autoSync.progress_company_name || 'Aguardando o andamento da execução no servidor.')}
                 </div>
               )}
 
@@ -509,6 +525,9 @@ const Configuracoes = () => {
                     </button>
                   </div>
 
+                  {latestRuns.get(syncKey(company.key, 'company_job'))?.status === 'failed' && (
+                    <p className="mt-3 text-xs text-red-600 dark:text-red-300">Última sincronização geral interrompida: {latestRuns.get(syncKey(company.key, 'company_job')).error_message || 'Consulte as etapas.'}</p>
+                  )}
                   <div className="mt-5 grid gap-3 lg:grid-cols-3">
                     {['departments', 'employees', 'schedules'].map((target) => (
                       <SyncStage
