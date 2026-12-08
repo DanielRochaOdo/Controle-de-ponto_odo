@@ -72,11 +72,12 @@ const SyncStage = ({ company, target, run, activeSync, dateTime }) => {
   const targetMeta = FLASH_SYNC_TARGETS[target];
   const Icon = meta.icon;
   const isThisActive = activeSync?.companyKey === company.key && activeSync?.target === target;
-  const running = isThisActive || isRecentRunning(run);
+  const liveRun = isRecentRunning(run) ? run : null;
+  const running = isThisActive || Boolean(liveRun);
   const failed = run?.status === 'failed' && !running;
   const completed = run?.status === 'completed';
-  const processed = Number(run?.current_company_employees_processed || 0);
-  const total = Number(run?.current_company_employees_total || 0);
+  const processed = Number(liveRun?.current_company_employees_processed || 0);
+  const total = Number(liveRun?.current_company_employees_total || 0);
   const progress = target === 'schedules' && total > 0
     ? Math.min(100, Math.round((processed / total) * 100))
     : running ? 45 : completed ? 100 : 0;
@@ -101,7 +102,7 @@ const SyncStage = ({ company, target, run, activeSync, dateTime }) => {
         {running ? (
           <>
             <div className="flex items-center justify-between gap-3">
-              <span className="font-medium text-[#2f8f17] dark:text-emerald-300">{run?.current_stage || 'Iniciando sincronização...'}</span>
+              <span className="font-medium text-[#2f8f17] dark:text-emerald-300">{liveRun?.current_stage || 'Preparando próxima etapa...'}</span>
               {target === 'schedules' && total > 0 && <strong className="text-[#173c2c] dark:text-slate-100">{processed}/{total}</strong>}
             </div>
             <div className="mt-2 h-1.5 overflow-hidden rounded-full bg-[#e3eddc] dark:bg-slate-800">

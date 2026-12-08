@@ -609,12 +609,16 @@ export async function syncFlashStructureCompany({
 
   let sourceEmployees;
   const departmentResult = await stage('departments', async (args) => {
-    const [departments, employees] = await Promise.all([
+    await updateRun(supabase, args.runId && supabase ? args.runId : null, { current_stage: 'Consultando departamentos e funcionários na Flash' });
+    // Aguarda as duas consultas antes de gravar ou liberar o bloqueio.
+    const [departments, employees] = await Promise.allSettled([
       operations.listDepartments(company.id),
       operations.listEmployees(company.id),
     ]);
-    sourceEmployees = employees;
-    return operations.syncDepartments({ ...args, sourceDepartments: departments, skipEmployeeBackfill: true });
+    if (departments.status === 'rejected') throw departments.reason;
+    if (employees.status === 'rejected') throw employees.reason;
+    sourceEmployees = employees.value;
+    return operations.syncDepartments({ ...args, sourceDepartments: departments.value, skipEmployeeBackfill: true });
   });
   const employeeResult = await stage('employees', (args) => operations.syncEmployees({
     ...args, sourceEmployees, sourceDepartmentsById: departmentResult.departmentsById, skipEmployeeBackfill: true,
@@ -815,6 +819,12 @@ export default async function handler(req, res) {
         finished_at: finishedAt,
         error_message: `[${stage}] ${String(error?.message || error)}`.slice(0, 1000),
       }).eq('id', runId);
+    }
+
+    if (supabase && lockStartedAt) {
+      const { error: unlockError } = await supabase.from('flash_structure_sync_settings')
+        .update({ is_running: false, running_started_at: null }).eq('id', 1).eq('running_started_at', lockStartedAt);
+      if (!unlockError) lockStartedAt = null;
     }
 
     return res.status(error?.statusCode || 500).json({

@@ -131,14 +131,16 @@ async function main() {
     const { error: finishError } = await supabase
       .from('flash_structure_sync_settings')
       .update({ is_running: false, running_started_at: null, progress_company_name: null, progress_target: null, progress_current: null, progress_total: null, progress_unit: null, last_updated_at: finishedAt, updated_at: finishedAt })
-      .eq('id', 1);
+      .eq('id', 1)
+      .eq('running_started_at', runningStartedAt);
     if (finishError) throw finishError;
     console.log(`Sincronização geral concluída em ${new Intl.DateTimeFormat('pt-BR', { timeZone: TIME_ZONE, dateStyle: 'short', timeStyle: 'short' }).format(new Date(finishedAt))}.`);
   } catch (error) {
     await supabase
       .from('flash_structure_sync_settings')
       .update({ is_running: false, running_started_at: null, progress_company_name: null, progress_target: null, progress_current: null, progress_total: null, progress_unit: null, updated_at: new Date().toISOString() })
-      .eq('id', 1);
+      .eq('id', 1)
+      .eq('running_started_at', runningStartedAt);
     throw error;
   }
 }
