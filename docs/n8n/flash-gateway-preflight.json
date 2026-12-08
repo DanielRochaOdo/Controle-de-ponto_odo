@@ -1,40 +1,99 @@
 {
-  "name": "Diagnóstico Flash Gateway - n8n 1.x",
+  "name": "Diagnóstico Flash Gateway - Crypto nativo",
   "nodes": [
     {
-      "parameters": {},
-      "id": "c761ca2f-8d64-45ad-a620-000000000201",
-      "name": "Executar diagnóstico",
+      "id": "be4a33c2-828e-4cc2-a8b0-000000000201",
+      "name": "Iniciar",
       "type": "n8n-nodes-base.manualTrigger",
       "typeVersion": 1,
       "position": [
         0,
         0
-      ]
+      ],
+      "parameters": {}
     },
     {
-      "parameters": {
-        "jsCode": "let cryptoDisponivel = false;\nlet ambienteAcessivel = false;\nlet chaveConfigurada = false;\ntry {\n  const crypto = require('crypto');\n  const key = Buffer.from(crypto.hkdfSync('sha256', crypto.randomBytes(32), Buffer.from('diagnostico'), Buffer.from('teste'), 32));\n  const iv = crypto.randomBytes(12);\n  const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);\n  const encrypted = Buffer.concat([cipher.update('ok','utf8'),cipher.final()]);\n  const decipher = crypto.createDecipheriv('aes-256-gcm',key,iv);\n  decipher.setAuthTag(cipher.getAuthTag());\n  cryptoDisponivel = Buffer.concat([decipher.update(encrypted),decipher.final()]).toString('utf8') === 'ok';\n} catch {}\ntry {\n  const key = $env.FLASH_GATEWAY_KEY;\n  ambienteAcessivel = true;\n  chaveConfigurada = typeof key === 'string' && /^[0-9a-fA-F]{64}$/.test(key);\n} catch {}\nreturn [{json: {cryptoDisponivel, ambienteAcessivel, chaveConfigurada}}];"
-      },
-      "id": "c761ca2f-8d64-45ad-a620-000000000202",
-      "name": "Verificar AES-GCM e ambiente",
-      "type": "n8n-nodes-base.code",
+      "id": "be4a33c2-828e-4cc2-a8b0-000000000202",
+      "name": "Cifrar teste",
+      "type": "n8n-nodes-base.crypto",
       "typeVersion": 2,
       "position": [
         240,
         0
       ],
+      "parameters": {
+        "action": "encrypt",
+        "mode": "symmetric",
+        "cipher": "aes-256-gcm",
+        "value": "flash-gateway-teste-sem-dados-pessoais",
+        "dataPropertyName": "ciphertext"
+      },
+      "onError": "stopWorkflow",
       "notesInFlow": true,
-      "notes": "Não consulta a Flash e não revela o valor da chave."
+      "notes": "Selecione uma credencial Crypto temporária. Não use a chave Flash."
+    },
+    {
+      "id": "be4a33c2-828e-4cc2-a8b0-000000000203",
+      "name": "Decifrar teste",
+      "type": "n8n-nodes-base.crypto",
+      "typeVersion": 2,
+      "position": [
+        480,
+        0
+      ],
+      "parameters": {
+        "action": "decrypt",
+        "mode": "symmetric",
+        "cipher": "aes-256-gcm",
+        "value": "={{ $json.ciphertext }}",
+        "dataPropertyName": "plaintext"
+      },
+      "onError": "stopWorkflow",
+      "notesInFlow": true,
+      "notes": "Selecione a mesma credencial Crypto."
+    },
+    {
+      "id": "be4a33c2-828e-4cc2-a8b0-000000000204",
+      "name": "Confirmar",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        720,
+        0
+      ],
+      "parameters": {
+        "jsCode": "return [{json:{cryptoDisponivel:$input.first().json.plaintext === 'flash-gateway-teste-sem-dados-pessoais'}}];"
+      }
     }
   ],
-  "pinData": {},
   "connections": {
-    "Executar diagnóstico": {
+    "Iniciar": {
       "main": [
         [
           {
-            "node": "Verificar AES-GCM e ambiente",
+            "node": "Cifrar teste",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Cifrar teste": {
+      "main": [
+        [
+          {
+            "node": "Decifrar teste",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Decifrar teste": {
+      "main": [
+        [
+          {
+            "node": "Confirmar",
             "type": "main",
             "index": 0
           }
@@ -43,6 +102,7 @@
     }
   },
   "active": false,
+  "pinData": {},
   "settings": {
     "executionOrder": "v1",
     "saveDataErrorExecution": "none",
