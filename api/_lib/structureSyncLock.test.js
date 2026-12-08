@@ -2,6 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { isExpiredStructureLock, recoverExpiredStructureLock, MANUAL_LOCK_TIMEOUT_MS, AUTO_LOCK_TIMEOUT_MS } from './structureSyncLock.js';
 
+import { MANUAL_QUEUED, MANUAL_RUNNING, MANUAL_QUEUE_TIMEOUT_MS } from './structureSyncJob.js';
+
 const now = Date.parse('2026-12-08T15:00:00Z');
 const state = (age, enabled = false) => ({ is_enabled: enabled, is_running: true, running_started_at: new Date(now - age).toISOString() });
 
@@ -33,6 +35,7 @@ test('recuperação usa compare-and-set e não libera uma execução nova', asyn
     return {
       update() { writes++; return this; },
       eq(key, value) { conditions.push([key, value]); return this; },
+      is(key, value) { conditions.push([key, value]); return this; },
       select() { return this; },
       async maybeSingle() { return { data: null, error: null }; },
       async single() { return { data: fresh, error: null }; },
@@ -51,6 +54,7 @@ test('expiração manual limpa progresso e registra somente os históricos do in
     return {
       update(values) { updates.push([table, values]); return this; },
       eq(key, value) { filters.push([table, key, value]); return this; },
+      is(key, value) { filters.push([table, key, value]); return this; },
       gte(key, value) { filters.push([table, key, value]); return this; },
       async lte(key, value) { filters.push([table, key, value]); return { error: null }; },
       select() { return this; },
@@ -63,4 +67,11 @@ test('expiração manual limpa progresso e registra somente os históricos do in
   assert.equal(updates[0][1].progress_target, null);
   assert.equal(updates[1][1].status, 'failed');
   assert.ok(filters.some(([table, key, value]) => table === 'flash_structure_sync_runs' && key === 'started_at' && value === expired.running_started_at));
+});
+
+test('job manual no GitHub não expira no limite curto da Vercel', () => {
+  assert.equal(isExpiredStructureLock({ ...state(MANUAL_LOCK_TIMEOUT_MS), progress_target: MANUAL_RUNNING }, now), false);
+  assert.equal(isExpiredStructureLock({ ...state(AUTO_LOCK_TIMEOUT_MS), progress_target: MANUAL_RUNNING }, now), true);
+  assert.equal(isExpiredStructureLock({ ...state(MANUAL_QUEUE_TIMEOUT_MS - 1), progress_target: MANUAL_QUEUED }, now), false);
+  assert.equal(isExpiredStructureLock({ ...state(MANUAL_QUEUE_TIMEOUT_MS), progress_target: MANUAL_QUEUED }, now), true);
 });
