@@ -1,7 +1,7 @@
 import { TimeNormalizationError, normalizeFlashTemporal } from './timezone.js';
 import { attendanceIdentity, createEmployeeDirectory, EmployeeIdentityError, identifier } from './employeeDirectory.js';
 
-import { RESPONSE_LIMIT, validGatewayKey, createGatewayRequest, sealGatewayMessage, openGatewayMessage, validateGatewayResponse } from './flashGatewayCrypto.js';
+import { RESPONSE_LIMIT, validGatewayKey, createGatewayRequest, createGatewayEnvelope, openGatewayMessage, validateGatewayResponse } from './flashGatewayCrypto.js';
 
 const FLASH_CORE_BASE_URL = 'https://api.flashapp.services/core/v1/';
 const FLASH_ATTENDANCE_BASE_URL = 'https://api.flashapp.services/time-and-attendance/v1/';
@@ -83,7 +83,7 @@ async function readGatewayBody(response) {
 
 async function postGateway(transport, path, query) {
   const request = createGatewayRequest(transport.target, path, query);
-  const jwe = sealGatewayMessage(transport.gatewayKey, 'request', request);
+  const requestEnvelope = await createGatewayEnvelope(transport.gatewayKey, request);
   let response;
   try {
     response = await fetch(transport.gatewayUrl, {
@@ -91,7 +91,7 @@ async function postGateway(transport, path, query) {
       redirect: 'error',
       signal: AbortSignal.timeout(45000),
       headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
-      body: JSON.stringify({ jwe }),
+      body: JSON.stringify(requestEnvelope),
     });
   } catch (cause) {
     const error = new Error('Não foi possível acessar o gateway Flash.', { cause });
@@ -111,7 +111,8 @@ async function postGateway(transport, path, query) {
 
   try {
     const envelope = await readGatewayBody(response);
-    const decoded = openGatewayMessage(transport.gatewayKey, 'response', envelope?.jwe);
+    if (envelope?.version !== 2) throw new Error('Unsupported response envelope');
+    const decoded = await openGatewayMessage(transport.gatewayKey, 'response', envelope.ciphertext);
     return validateGatewayResponse(decoded, request.requestId);
   } catch (cause) {
     const error = new Error('Resposta do gateway Flash não autenticada ou inválida.', { cause });
