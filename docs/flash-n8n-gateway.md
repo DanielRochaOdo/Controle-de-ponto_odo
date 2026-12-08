@@ -1,16 +1,38 @@
-# Gateway Flash cifrado (n8n 1.122.5)
+# Gateway Flash cifrado — n8n 2.50.8
 
-## Protocolo e pré-requisitos
+## Preparação
 
-A PR é para validação, não para ativação imediata. HTTPS continua preferencial. Em HTTP, somente o envelope JWE A256GCM trafega; a chave de 32 bytes permanece nos servidores. HKDF separa as chaves de requisição e resposta. O status da Flash e o corpo retornam dentro do envelope autenticado. Não existe fallback para chamadas diretas ou Bearer.
+A PR permanece draft até a validação na instância real. Não alterar Docker, liberar módulos Code ou usar variáveis de ambiente do n8n. O node Crypto v2 nativo guarda os segredos como credenciais. O HTTP Request utiliza a credencial Flash API - Produção já existente. O novo endpoint utiliza somente operações de leitura.
 
-No n8n 1.122.5 o node Code precisa ter acesso autorizado ao módulo `crypto` do Node.js e à variável de ambiente `FLASH_GATEWAY_KEY`. Não desabilitar isolamento ou proteções globais para contornar bloqueios. Caso indisponível, o administrador deve aprovar um meio seguro de injetar a chave ou atualizar o n8n para uma versão corrigida com suporte nativo. Não inserir chaves em código, parâmetros de nodes, JSON exportado ou logs.
+Gere localmente a chave mestre e as três credenciais derivadas utilizando Node.js:
 
-1. Gerar localmente `openssl rand -hex 32`. Configurar a mesma chave, sem divulgá-la, no n8n, na Vercel e nas Secrets do GitHub como `FLASH_GATEWAY_KEY`.
-2. Importar `docs/n8n/flash-api-gateway-secure.json` desativado, selecionar exclusivamente a credencial Flash existente no node HTTP Request e validar em rede controlada.
-3. Usar o novo path `flash-api-gateway-secure` em `FLASH_GATEWAY_URL` (na Vercel e no GitHub). Não passar `Authorization` ou `x-flash-auth` para o gateway.
-4. Verificar autenticação, adulteração, expiração, vínculo de resposta e sincronizações antes do merge. Desativar o webhook antigo em texto aberto; remover `FLASH_GATEWAY_TOKEN` e qualquer `FLASH_API_KEY` remanescente na Vercel e no GitHub. Preservar a chave Flash apenas na credencial do n8n.
+```js
+const {randomBytes,hkdfSync} = require('node:crypto');
+const master = randomBytes(32);
+const derive = label => Buffer.from(hkdfSync('sha256',master,Buffer.from('flash-gateway-native-v2'),Buffer.from(label),32)).toString('hex');
+console.log('FLASH_GATEWAY_KEY='+master.toString('hex'));
+console.log('ENTRADA_PASSPHRASE='+derive('request'));
+console.log('ENTRADA_HMAC='+derive('auth'));
+console.log('SAIDA_PASSPHRASE='+derive('response'));
+```
 
-O JSON externo é `{ "jwe": "<compact JWE>" }`. As requisições possuem validade de 60 segundos, identificador aleatório e IV de 96 bits. A resposta autenticada é vinculada ao identificador e contém `statusCode`, `payload` e opcionalmente `retryAfter`. Os endpoints são somente leitura. A janela de validade limita replays antigos, mas não impede todos os replays dentro da janela; não é substituto completo de TLS, controle de acesso de rede, proteção de disponibilidade ou atualizações de segurança. Não expor a interface administrativa do n8n. Não armazenar execuções com dados pessoais ou chaves. A API Flash continua sendo acessada por HTTPS pelo n8n.
+Nunca enviar os valores pelo chat, logs ou Git. Configurar as credenciais pelo console local da VM ou por um canal administrativo protegido, não pelo painel HTTP público.
 
-Nenhuma migration ou function serverless nova.
+1. Importar `docs/n8n/flash-api-gateway-secure.json`, sem publicar. Criar credencial Crypto `Flash Gateway - Entrada`: Encryption Passphrase = ENTRADA_PASSPHRASE, Hmac Secret = ENTRADA_HMAC. Selecionar nos nodes HMAC da requisição e Descriptografar requisição.
+2. Criar credencial Crypto `Flash Gateway - Saída`: Encryption Passphrase = SAIDA_PASSPHRASE. Selecionar no node Criptografar resposta.
+3. Selecionar a credencial Flash API - Produção no HTTP Request. Manter desativado o salvamento de execuções do gateway. Não permitir redirecionamentos da Flash.
+4. Usar `docs/n8n/flash-gateway-preflight.json` para validar o Crypto nativo sem chamar a Flash. Selecionar a mesma credencial Crypto nos dois nodes de teste.
+5. Validar o novo webhook em rede controlada com `node scripts/test-flash-gateway.mjs` (variáveis FLASH_GATEWAY_KEY e FLASH_GATEWAY_URL apenas no ambiente local). O teste rejeita MAC inválido e autentica uma consulta deliberadamente proibida, sem acessar a Flash. Avaliar latência/CPU/memória e validar as sincronizações antes da publicação do sistema.
+6. Configurar FLASH_GATEWAY_KEY (chave mestre) e FLASH_GATEWAY_URL (path /webhook/flash-api-gateway-secure) nas Secrets do GitHub e na Vercel. Não cadastrar chave Flash nem Bearer. Despublicar o gateway antigo em texto aberto e remover FLASH_GATEWAY_TOKEN e eventual FLASH_API_KEY remanescente. Não fazer merge até concluir as validações.
+
+## Protocolo
+
+A requisição JSON contém version=2, issuedAt (epoch em milissegundos), ciphertext (base64 nativo do Crypto v2) e mac (HMAC-SHA256 hexadecimal). O MAC cobre prefixo flash-gateway-v2, quebra de linha, timestamp, quebra de linha e ciphertext. Antes do scrypt, o gateway valida limites, timestamp e HMAC. O payload cifrado contém versão, UUID da requisição, prazo de 60s, target, path e query.
+
+O Crypto v2 da versão 2.50.8 utiliza scrypt N=65536, r=8, p=1, maxmem=128 MiB e o layout binário version=1 + salt 16 + IV 12 + tag 16 + ciphertext, codificado em base64. As passphrases direcionais e a chave HMAC são derivadas por HKDF-SHA256 de uma chave mestre aleatória. O status upstream e o conteúdo da resposta ficam cifrados e vinculados ao UUID. Respostas sem autenticação são rejeitadas; não há fallback.
+
+Fonte do formato: https://github.com/n8n-io/n8n/blob/n8n@2.50.8/packages/nodes-base/nodes/Crypto/v2/CryptoV2.node.ts
+
+## Limitações e segurança
+
+HTTPS permanece preferencial. A cifra protege conteúdo e integridade, não metadados HTTP, disponibilidade nem o painel administrativo público. A janela de validade limita replay antigo, mas não impede repetição dentro da janela. O gateway é somente leitura. Rate limit de rede, proteção do editor e atualização de segurança continuam necessários. O scrypt consome cerca de 64 MiB por derivação e deve ser medido sob concorrência real. Não salvar dados pessoais nos logs ou execuções; não ativar transporte em texto aberto. Nenhuma migration ou function serverless nova.
