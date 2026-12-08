@@ -1,0 +1,612 @@
+{
+  "name": "Flash API Gateway - Crypto nativo v2",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "flash-api-gateway-secure",
+        "authentication": "none",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "id": "be4a33c2-828e-4cc2-a8b0-000000000001",
+      "name": "Webhook cifrado",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2.1,
+      "position": [
+        0,
+        0
+      ],
+      "webhookId": "be4a33c2-828e-4cc2-a8b0-000000000101",
+      "notesInFlow": true,
+      "notes": "Protocolo v2: HMAC e AES-256-GCM. Não enviar Bearer. Importar sem publicar."
+    },
+    {
+      "id": "be4a33c2-828e-4cc2-a8b0-000000000002",
+      "name": "Validar envelope",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        200,
+        0
+      ],
+      "parameters": {
+        "jsCode": "const body = $input.first().json.body;\nconst now = Date.now();\nif (!body || body.version !== 2 || !Number.isSafeInteger(body.issuedAt) ||\n    body.issuedAt > now + 15000 || now > body.issuedAt + 60000 ||\n    typeof body.ciphertext !== 'string' || body.ciphertext.length < 64 ||\n    body.ciphertext.length > 32768 || body.ciphertext.length % 4 !== 0 ||\n    !/^[A-Za-z0-9+/]+={0,2}$/.test(body.ciphertext) ||\n    typeof body.mac !== 'string' || !/^[0-9a-f]{64}$/.test(body.mac)) {\n  return [{json:{ok:false}}];\n}\nreturn [{json:{ok:true,issuedAt:body.issuedAt,ciphertext:body.ciphertext,mac:body.mac,\n  macInput:'flash-gateway-v2\\n'+body.issuedAt+'\\n'+body.ciphertext}}];"
+      }
+    },
+    {
+      "id": "be4a33c2-828e-4cc2-a8b0-000000000003",
+      "name": "Envelope válido?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        400,
+        0
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "be4a33c2-828e-4cc2-a8b0-000000000103",
+              "leftValue": "={{ $json.ok }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "be4a33c2-828e-4cc2-a8b0-000000000004",
+      "name": "HMAC da requisição",
+      "type": "n8n-nodes-base.crypto",
+      "typeVersion": 2,
+      "position": [
+        600,
+        -80
+      ],
+      "parameters": {
+        "action": "hmac",
+        "type": "SHA256",
+        "encoding": "hex",
+        "binaryData": false,
+        "value": "={{ $json.macInput }}",
+        "dataPropertyName": "computedMac"
+      },
+      "onError": "continueErrorOutput",
+      "notesInFlow": true,
+      "notes": "Credencial Flash Gateway - Entrada (campo Hmac Secret)."
+    },
+    {
+      "id": "be4a33c2-828e-4cc2-a8b0-000000000005",
+      "name": "Conferir HMAC",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        800,
+        -80
+      ],
+      "parameters": {
+        "jsCode": "const data = $input.first().json;\nconst supplied = data.mac;\nconst computed = data.computedMac;\nlet difference = 1;\nif (typeof supplied === 'string' && typeof computed === 'string' &&\n    /^[0-9a-f]{64}$/.test(supplied) && /^[0-9a-f]{64}$/.test(computed)) {\n  difference = 0;\n  for (let i = 0; i < 64; i++) difference |= supplied.charCodeAt(i) ^ computed.charCodeAt(i);\n}\nreturn [{json:{authenticated:difference === 0,ciphertext:difference === 0 ? data.ciphertext : ''}}];"
+      }
+    },
+    {
+      "id": "be4a33c2-828e-4cc2-a8b0-000000000006",
+      "name": "HMAC válido?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1000,
+        -80
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "be4a33c2-828e-4cc2-a8b0-000000000106",
+              "leftValue": "={{ $json.authenticated }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "be4a33c2-828e-4cc2-a8b0-000000000007",
+      "name": "Descriptografar requisição",
+      "type": "n8n-nodes-base.crypto",
+      "typeVersion": 2,
+      "position": [
+        1200,
+        -160
+      ],
+      "parameters": {
+        "action": "decrypt",
+        "mode": "symmetric",
+        "cipher": "aes-256-gcm",
+        "value": "={{ $json.ciphertext }}",
+        "dataPropertyName": "plaintext"
+      },
+      "onError": "continueErrorOutput",
+      "notesInFlow": true,
+      "notes": "Use a mesma credencial Flash Gateway - Entrada (campo Encryption Passphrase)."
+    },
+    {
+      "id": "be4a33c2-828e-4cc2-a8b0-000000000008",
+      "name": "Validar rota",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1400,
+        -160
+      ],
+      "parameters": {
+        "jsCode": "const data = $input.first().json;\nconst outer = $('Validar envelope').first().json;\nlet request;\ntry {\n  request = JSON.parse(data.plaintext);\n  const now = Date.now();\n  if (request?.version !== 2 || typeof request.requestId !== 'string' ||\n      !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(request.requestId) ||\n      !Number.isSafeInteger(request.issuedAt) || !Number.isSafeInteger(request.expiresAt) ||\n      request.issuedAt !== outer.issuedAt || request.expiresAt !== request.issuedAt + 60000 ||\n      request.issuedAt > now + 15000 || now > request.expiresAt) throw new Error('Invalid request');\n} catch {\n  return [{json:{authorized:false,valid:false}}];\n}\nconst target = request.target;\nconst path = request.path;\nconst query = request.query;\nconst bases = {\n  core: 'https://api.flashapp.services/core/v1/',\n  attendance: 'https://api.flashapp.services/time-and-attendance/v1/',\n};\nconst routes = {\n  core: [\n    { name: 'employees-list', match: /^employees$/, allowed: ['page','limit','companyId','externalIds'], required: ['page','limit','companyId'] },\n    { name: 'employee-detail', match: /^employees\\/[A-Za-z0-9_-]+$/, allowed: [], required: [] },\n    { name: 'departments', match: /^departments$/, allowed: ['companyId'], required: ['companyId'] },\n  ],\n  attendance: [\n    { name: 'timetable-allocations', match: /^timetables\\/allocations$/, allowed: ['companyId','startDate','endDate','employeeId','externalId'], required: ['companyId','startDate','endDate'] },\n    { name: 'attendance-day', match: /^attendance\\/day$/, allowed: ['companyId','date'], required: ['companyId','date'] },\n    { name: 'events', match: /^events$/, allowed: ['year','month','companyId'], required: ['year','month','companyId'] },\n  ],\n};\nfunction rejectRoute(message) {\n  return [{json: {\n    authorized: true, valid: false, requestId: request.requestId, statusCode: 400,\n    payload: {error: 'FLASH_GATEWAY_REQUEST_REJECTED', message},\n  }}];\n}\n\nif (typeof target !== 'string' || !Object.prototype.hasOwnProperty.call(bases, target)) {\n  return rejectRoute('Target inválido.');\n}\nif (typeof path !== 'string' || !path || path.length > 180 || path.includes('..') || /[?#\\\\]/.test(path)) {\n  return rejectRoute('Path inválido.');\n}\nif (!query || typeof query !== 'object' || Array.isArray(query)) {\n  return rejectRoute('Query inválida.');\n}\nconst route = routes[target].find((candidate) => candidate.match.test(path));\nif (!route) return rejectRoute('Endpoint não permitido.');\nif (Object.keys(query).some((key) => !route.allowed.includes(key))) {\n  return rejectRoute('Parâmetro não permitido.');\n}\nif (route.required.some((key) => !Object.prototype.hasOwnProperty.call(query, key) ||\n    typeof query[key] !== 'string' || !query[key].trim())) {\n  return rejectRoute('Parâmetro obrigatório ausente.');\n}\nconst pairs = [];\nfor (const [key, value] of Object.entries(query)) {\n  if (typeof value !== 'string' || value.length > 2048) {\n    return rejectRoute('Valor de query inválido.');\n  }\n  if (value !== '') pairs.push(encodeURIComponent(key) + '=' + encodeURIComponent(value));\n}\nreturn [{json: {\n  authorized: true, valid: true, requestId: request.requestId,\n  url: bases[target] + path + (pairs.length ? '?' + pairs.join('&') : ''),\n}}];\n"
+      }
+    },
+    {
+      "id": "be4a33c2-828e-4cc2-a8b0-000000000009",
+      "name": "Requisição autenticada?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1600,
+        -160
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "be4a33c2-828e-4cc2-a8b0-000000000109",
+              "leftValue": "={{ $json.authorized }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "be4a33c2-828e-4cc2-a8b0-000000000010",
+      "name": "Endpoint permitido?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1800,
+        -320
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "be4a33c2-828e-4cc2-a8b0-000000000110",
+              "leftValue": "={{ $json.valid }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "parameters": {
+        "url": "={{ $json.url }}",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Accept",
+              "value": "application/json"
+            }
+          ]
+        },
+        "options": {
+          "timeout": 30000,
+          "redirect": {
+            "redirect": {
+              "followRedirects": false
+            }
+          },
+          "allowUnauthorizedCerts": false,
+          "response": {
+            "response": {
+              "fullResponse": true,
+              "neverError": true,
+              "responseFormat": "json"
+            }
+          }
+        }
+      },
+      "id": "be4a33c2-828e-4cc2-a8b0-000000000011",
+      "name": "Flash API",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        2000,
+        -160
+      ],
+      "onError": "continueRegularOutput",
+      "notesInFlow": true,
+      "notes": "Selecione a credencial HTTP Header Auth da Flash já configurada. Não inclua segredos no workflow."
+    },
+    {
+      "id": "be4a33c2-828e-4cc2-a8b0-000000000012",
+      "name": "Preparar resposta",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2200,
+        -320
+      ],
+      "parameters": {
+        "jsCode": "const origin = $('Validar rota').first().json;\nconst upstream = $input.first().json;\nlet statusCode, payload, retryAfter;\nif (!origin.valid) {\n  statusCode = origin.statusCode;\n  payload = origin.payload;\n} else {\n  statusCode = Number(upstream.statusCode);\n  payload = upstream.body;\n  if (!Number.isInteger(statusCode) || statusCode < 200 || statusCode > 599) {\n    statusCode = 502;\n    payload = {error:'FLASH_UPSTREAM_UNAVAILABLE'};\n  } else if (payload === undefined || payload === null || payload === '') {\n    payload = {};\n  } else if (typeof payload === 'string') {\n    try { payload = JSON.parse(payload); } catch {\n      statusCode = 502;\n      payload = {error:'FLASH_UPSTREAM_INVALID_JSON'};\n    }\n  }\n  retryAfter = Number(upstream.headers?.['retry-after']);\n}\nconst response = {version:2,requestId:origin.requestId,statusCode,payload};\nif (Number.isFinite(retryAfter) && retryAfter > 0) response.retryAfter = Math.min(retryAfter,10);\nlet plaintext = JSON.stringify(response);\nlet byteLength = 0;\nfor (const char of plaintext) {\n  const c = char.codePointAt(0);\n  byteLength += c < 128 ? 1 : c < 2048 ? 2 : c < 65536 ? 3 : 4;\n}\nif (4 * Math.ceil((byteLength + 45)/3) > 16 * 1024 * 1024) {\n  plaintext = JSON.stringify({version:2,requestId:origin.requestId,statusCode:502,payload:{error:'FLASH_GATEWAY_RESPONSE_TOO_LARGE'}});\n}\nreturn [{json:{plaintext}}];"
+      }
+    },
+    {
+      "id": "be4a33c2-828e-4cc2-a8b0-000000000013",
+      "name": "Criptografar resposta",
+      "type": "n8n-nodes-base.crypto",
+      "typeVersion": 2,
+      "position": [
+        2400,
+        -320
+      ],
+      "parameters": {
+        "action": "encrypt",
+        "mode": "symmetric",
+        "cipher": "aes-256-gcm",
+        "value": "={{ $json.plaintext }}",
+        "dataPropertyName": "ciphertext"
+      },
+      "onError": "continueErrorOutput",
+      "notesInFlow": true,
+      "notes": "Credencial Flash Gateway - Saída (Encryption Passphrase)."
+    },
+    {
+      "id": "be4a33c2-828e-4cc2-a8b0-000000000014",
+      "name": "Responder cifrado",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.5,
+      "position": [
+        2600,
+        -320
+      ],
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ { version: 2, ciphertext: $json.ciphertext } }}",
+        "options": {
+          "responseCode": 200,
+          "responseHeaders": {
+            "entries": [
+              {
+                "name": "Cache-Control",
+                "value": "no-store"
+              },
+              {
+                "name": "X-Content-Type-Options",
+                "value": "nosniff"
+              }
+            ]
+          },
+          "enableStreaming": false
+        }
+      }
+    },
+    {
+      "id": "be4a33c2-828e-4cc2-a8b0-000000000015",
+      "name": "Rejeitar requisição",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.5,
+      "position": [
+        1400,
+        300
+      ],
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ { error: 'FLASH_GATEWAY_UNAUTHORIZED' } }}",
+        "options": {
+          "responseCode": 403,
+          "responseHeaders": {
+            "entries": [
+              {
+                "name": "Cache-Control",
+                "value": "no-store"
+              },
+              {
+                "name": "X-Content-Type-Options",
+                "value": "nosniff"
+              }
+            ]
+          },
+          "enableStreaming": false
+        }
+      }
+    },
+    {
+      "id": "be4a33c2-828e-4cc2-a8b0-000000000016",
+      "name": "Falha segura",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.5,
+      "position": [
+        2400,
+        80
+      ],
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ { error: 'FLASH_GATEWAY_UNAVAILABLE' } }}",
+        "options": {
+          "responseCode": 503,
+          "responseHeaders": {
+            "entries": [
+              {
+                "name": "Cache-Control",
+                "value": "no-store"
+              },
+              {
+                "name": "X-Content-Type-Options",
+                "value": "nosniff"
+              }
+            ]
+          },
+          "enableStreaming": false
+        }
+      }
+    }
+  ],
+  "pinData": {},
+  "connections": {
+    "Webhook cifrado": {
+      "main": [
+        [
+          {
+            "node": "Validar envelope",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Validar envelope": {
+      "main": [
+        [
+          {
+            "node": "Envelope válido?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Envelope válido?": {
+      "main": [
+        [
+          {
+            "node": "HMAC da requisição",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Rejeitar requisição",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "HMAC da requisição": {
+      "main": [
+        [
+          {
+            "node": "Conferir HMAC",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Falha segura",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Conferir HMAC": {
+      "main": [
+        [
+          {
+            "node": "HMAC válido?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "HMAC válido?": {
+      "main": [
+        [
+          {
+            "node": "Descriptografar requisição",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Rejeitar requisição",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Descriptografar requisição": {
+      "main": [
+        [
+          {
+            "node": "Validar rota",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Rejeitar requisição",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Validar rota": {
+      "main": [
+        [
+          {
+            "node": "Requisição autenticada?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Requisição autenticada?": {
+      "main": [
+        [
+          {
+            "node": "Endpoint permitido?",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Rejeitar requisição",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Endpoint permitido?": {
+      "main": [
+        [
+          {
+            "node": "Flash API",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Preparar resposta",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Flash API": {
+      "main": [
+        [
+          {
+            "node": "Preparar resposta",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Preparar resposta": {
+      "main": [
+        [
+          {
+            "node": "Criptografar resposta",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Criptografar resposta": {
+      "main": [
+        [
+          {
+            "node": "Responder cifrado",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Falha segura",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "saveDataErrorExecution": "none",
+    "saveDataSuccessExecution": "none",
+    "saveManualExecutions": false,
+    "saveExecutionProgress": false
+  },
+  "versionId": "be4a33c2-828e-4cc2-a8b0-000000000199",
+  "tags": []
+}

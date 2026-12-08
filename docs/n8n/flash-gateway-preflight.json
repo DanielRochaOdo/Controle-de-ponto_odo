@@ -1,0 +1,114 @@
+{
+  "name": "Diagnóstico Flash Gateway - Crypto nativo",
+  "nodes": [
+    {
+      "id": "be4a33c2-828e-4cc2-a8b0-000000000201",
+      "name": "Iniciar",
+      "type": "n8n-nodes-base.manualTrigger",
+      "typeVersion": 1,
+      "position": [
+        0,
+        0
+      ],
+      "parameters": {}
+    },
+    {
+      "id": "be4a33c2-828e-4cc2-a8b0-000000000202",
+      "name": "Cifrar teste",
+      "type": "n8n-nodes-base.crypto",
+      "typeVersion": 2,
+      "position": [
+        240,
+        0
+      ],
+      "parameters": {
+        "action": "encrypt",
+        "mode": "symmetric",
+        "cipher": "aes-256-gcm",
+        "value": "flash-gateway-teste-sem-dados-pessoais",
+        "dataPropertyName": "ciphertext"
+      },
+      "onError": "stopWorkflow",
+      "notesInFlow": true,
+      "notes": "Selecione uma credencial Crypto temporária. Não use a chave Flash."
+    },
+    {
+      "id": "be4a33c2-828e-4cc2-a8b0-000000000203",
+      "name": "Decifrar teste",
+      "type": "n8n-nodes-base.crypto",
+      "typeVersion": 2,
+      "position": [
+        480,
+        0
+      ],
+      "parameters": {
+        "action": "decrypt",
+        "mode": "symmetric",
+        "cipher": "aes-256-gcm",
+        "value": "={{ $json.ciphertext }}",
+        "dataPropertyName": "plaintext"
+      },
+      "onError": "stopWorkflow",
+      "notesInFlow": true,
+      "notes": "Selecione a mesma credencial Crypto."
+    },
+    {
+      "id": "be4a33c2-828e-4cc2-a8b0-000000000204",
+      "name": "Confirmar",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        720,
+        0
+      ],
+      "parameters": {
+        "jsCode": "return [{json:{cryptoDisponivel:$input.first().json.plaintext === 'flash-gateway-teste-sem-dados-pessoais'}}];"
+      }
+    }
+  ],
+  "connections": {
+    "Iniciar": {
+      "main": [
+        [
+          {
+            "node": "Cifrar teste",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Cifrar teste": {
+      "main": [
+        [
+          {
+            "node": "Decifrar teste",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Decifrar teste": {
+      "main": [
+        [
+          {
+            "node": "Confirmar",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "pinData": {},
+  "settings": {
+    "executionOrder": "v1",
+    "saveDataErrorExecution": "none",
+    "saveDataSuccessExecution": "none",
+    "saveManualExecutions": false,
+    "saveExecutionProgress": false
+  },
+  "tags": []
+}

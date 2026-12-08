@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import { createClient } from '@supabase/supabase-js';
+import { flashGet, getFlashConfigurationError } from './_lib/flash.js';
 import { getConfiguredFlashCompanies, getMissingFlashCompanies } from './_lib/flashCompanies.js';
 
 const FLASH_ATTENDANCE_BASE_URL = 'https://api.flashapp.services/time-and-attendance/v1/';
@@ -85,26 +86,16 @@ const currentMonthInAppTimezone = () => {
 const validMonth = (value) => /^\d{4}-\d{2}$/.test(value || '') && Number(value.slice(5, 7)) >= 1 && Number(value.slice(5, 7)) <= 12;
 
 async function listEvents(companyId, year, month) {
-  const apiKey = process.env.FLASH_API_KEY;
-  if (!apiKey) throw new Error('FLASH_API_KEY não configurada.');
-
-  const url = new URL('events', FLASH_ATTENDANCE_BASE_URL);
-  url.searchParams.set('year', String(year));
-  url.searchParams.set('month', String(Number(month)));
-  url.searchParams.set('companyId', String(companyId));
-
-  const response = await fetch(url, {
-    headers: {
-      'x-flash-auth': apiKey,
-      Accept: 'application/json',
-    },
+  const payload = await flashGet(FLASH_ATTENDANCE_BASE_URL, 'events', {
+    year,
+    month: Number(month),
+    companyId,
   });
-  const payload = await response.json().catch(() => ({}));
 
-  if (!response.ok || payload?.success === false) {
-    const error = new Error(payload?.message || `Flash API respondeu ${response.status}`);
-    error.status = response.status;
-    error.endpoint = `${url.origin}${url.pathname}`;
+  if (payload?.success === false) {
+    const error = new Error(payload?.message || 'Flash API recusou a consulta de eventos.');
+    error.code = 'FLASH_EVENTS_RESPONSE_ERROR';
+    error.endpoint = new URL('events', FLASH_ATTENDANCE_BASE_URL).toString();
     error.requestId = payload?.request_id || payload?.requestId || null;
     throw error;
   }
@@ -229,7 +220,8 @@ export default async function handler(req, res) {
 
   const token = getToken(req);
   if (!token) return res.status(401).json({ error: 'Não autenticado.' });
-  if (!process.env.FLASH_API_KEY) return res.status(500).json({ stage: 'configuração', error: 'FLASH_API_KEY não configurada.' });
+  const flashConfigurationError = getFlashConfigurationError();
+  if (flashConfigurationError) return res.status(500).json({ stage: 'configuração', error: flashConfigurationError });
 
   const { month } = req.body || {};
   if (!validMonth(month)) return res.status(400).json({ error: 'Competência inválida.' });

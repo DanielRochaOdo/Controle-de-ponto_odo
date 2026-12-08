@@ -1,8 +1,54 @@
 import { TimeNormalizationError, normalizeFlashTemporal } from './timezone.js';
 import { attendanceIdentity, createEmployeeDirectory, EmployeeIdentityError, identifier } from './employeeDirectory.js';
 
+import { RESPONSE_LIMIT, validGatewayKey, createGatewayRequest, createGatewayEnvelope, openGatewayMessage, validateGatewayResponse } from './flashGatewayCrypto.js';
+
 const FLASH_CORE_BASE_URL = 'https://api.flashapp.services/core/v1/';
 const FLASH_ATTENDANCE_BASE_URL = 'https://api.flashapp.services/time-and-attendance/v1/';
+
+const FLASH_GATEWAY_TARGETS = new Map([
+  [FLASH_CORE_BASE_URL, 'core'],
+  [FLASH_ATTENDANCE_BASE_URL, 'attendance'],
+]);
+
+const envValue = (name) => String(process.env[name] || '').trim();
+
+export function getFlashConfigurationError() {
+  const gatewayUrl = envValue('FLASH_GATEWAY_URL');
+  if (!gatewayUrl || !validGatewayKey(envValue('FLASH_GATEWAY_KEY'))) {
+    return 'Configure FLASH_GATEWAY_URL e FLASH_GATEWAY_KEY (64 caracteres hexadecimais).';
+  }
+  try {
+    const parsed = new URL(gatewayUrl);
+    if (!['http:', 'https:'].includes(parsed.protocol) || parsed.username || parsed.password ||
+        parsed.search || parsed.hash || !parsed.pathname.endsWith('/flash-api-gateway-secure')) {
+      return 'FLASH_GATEWAY_URL deve apontar para o webhook flash-api-gateway-secure.';
+    }
+  } catch {
+    return 'FLASH_GATEWAY_URL inválida.';
+  }
+  return null;
+}
+
+export function isFlashConfigured() {
+  return getFlashConfigurationError() === null;
+}
+
+function getFlashTransport(baseUrl) {
+  const configurationError = getFlashConfigurationError();
+  if (configurationError) {
+    const error = new Error(configurationError);
+    error.code = 'FLASH_CONFIGURATION_ERROR';
+    throw error;
+  }
+  const target = FLASH_GATEWAY_TARGETS.get(baseUrl);
+  if (!target) {
+    const error = new Error('Base URL da Flash não suportada pelo gateway.');
+    error.code = 'FLASH_GATEWAY_TARGET_UNSUPPORTED';
+    throw error;
+  }
+  return { target, gatewayUrl: envValue('FLASH_GATEWAY_URL'), gatewayKey: envValue('FLASH_GATEWAY_KEY') };
+}
 
 const pick = (object, paths) => {
   for (const path of paths) {
@@ -13,66 +59,104 @@ const pick = (object, paths) => {
 };
 const asArray = (value) => Array.isArray(value) ? value : [];
 
-async function parseFlashJson(response, url) {
-  const body = await response.text();
-  if (!body) return {};
+async function readGatewayBody(response) {
+  const reader = response.body?.getReader();
+  if (!reader) throw new Error('Empty gateway response');
+  const chunks = [];
+  let size = 0;
   try {
-    return JSON.parse(body);
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      size += value.byteLength;
+      if (size > RESPONSE_LIMIT + 1024) {
+        await reader.cancel();
+        throw new Error('Gateway response too large');
+      }
+      chunks.push(Buffer.from(value));
+    }
+    return JSON.parse(Buffer.concat(chunks).toString('utf8'));
+  } finally {
+    reader.releaseLock();
+  }
+}
+
+async function postGateway(transport, path, query) {
+  const request = createGatewayRequest(transport.target, path, query);
+  const requestEnvelope = await createGatewayEnvelope(transport.gatewayKey, request);
+  let response;
+  try {
+    response = await fetch(transport.gatewayUrl, {
+      method: 'POST',
+      redirect: 'error',
+      signal: AbortSignal.timeout(45000),
+      headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
+      body: JSON.stringify(requestEnvelope),
+    });
   } catch (cause) {
-    const error = new Error(`Flash API retornou JSON inválido em ${url.pathname}.`, { cause });
-    error.code = 'FLASH_INVALID_JSON';
+    const error = new Error('Não foi possível acessar o gateway Flash.', { cause });
+    error.code = 'FLASH_GATEWAY_NETWORK_ERROR';
+    error.retryable = true;
+    throw error;
+  }
+
+  if (response.status !== 200) {
+    await response.body?.cancel();
+    const error = new Error('Gateway Flash recusou a requisição cifrada (HTTP ' + response.status + ').');
+    error.code = 'FLASH_GATEWAY_TRANSPORT_ERROR';
     error.status = response.status;
-    error.endpoint = `${url.origin}${url.pathname}`;
+    error.retryable = [408, 425, 429, 500, 502, 503, 504].includes(response.status);
+    throw error;
+  }
+
+  try {
+    const envelope = await readGatewayBody(response);
+    if (envelope?.version !== 2) throw new Error('Unsupported response envelope');
+    const decoded = await openGatewayMessage(transport.gatewayKey, 'response', envelope.ciphertext);
+    return validateGatewayResponse(decoded, request.requestId);
+  } catch (cause) {
+    const error = new Error('Resposta do gateway Flash não autenticada ou inválida.', { cause });
+    error.code = 'FLASH_GATEWAY_RESPONSE_INVALID';
     throw error;
   }
 }
 
 export async function flashGet(baseUrl, path, query = {}) {
-  const apiKey = process.env.FLASH_API_KEY;
-  if (!apiKey) throw new Error('FLASH_API_KEY não configurada.');
-
-  const url = new URL(String(path).replace(/^\/+/, ''), baseUrl);
+  const transport = getFlashTransport(baseUrl);
+  const normalizedPath = String(path).replace(/^\/+/, '');
+  const url = new URL(normalizedPath, baseUrl);
+  const normalizedQuery = {};
   Object.entries(query).forEach(([key, value]) => {
-    if (value !== undefined && value !== null && value !== '') url.searchParams.set(key, String(value));
+    if (value !== undefined && value !== null && value !== '') normalizedQuery[key] = String(value);
   });
 
   const retryableStatuses = new Set([405, 408, 425, 429, 500, 502, 503, 504]);
   let response;
   for (let attempt = 0; attempt < 3; attempt += 1) {
     try {
-      response = await fetch(url, {
-        headers: {
-          'x-flash-auth': apiKey,
-          Accept: 'application/json',
-        },
-      });
+      response = await postGateway(transport, normalizedPath, normalizedQuery);
     } catch (error) {
-      if (attempt === 2) throw error;
+      if (!error.retryable || attempt === 2) throw error;
       await new Promise((resolve) => setTimeout(resolve, 1000 * (2 ** attempt)));
       continue;
     }
-
-    if (!retryableStatuses.has(response.status) || attempt === 2) break;
-
-    const retryAfter = Number(response.headers.get('retry-after'));
+    if (!retryableStatuses.has(response.statusCode) || attempt === 2) break;
+    const retryAfter = Number(response.retryAfter);
     const waitMs = Number.isFinite(retryAfter) && retryAfter > 0
       ? Math.min(retryAfter * 1000, 10000)
       : 1000 * (2 ** attempt);
-    await response.body?.cancel();
     await new Promise((resolve) => setTimeout(resolve, waitMs));
   }
 
-  const payload = await parseFlashJson(response, url);
-
-  if (!response.ok) {
-    const error = new Error(payload?.message || `Flash API respondeu ${response.status}`);
-    error.code = 'FLASH_HTTP_ERROR';
-    error.status = response.status;
-    error.endpoint = `${url.origin}${url.pathname}`;
+  const payload = response.payload;
+  if (response.statusCode < 200 || response.statusCode >= 300) {
+    const error = new Error(String(payload?.message || payload?.error || ('Flash API respondeu ' + response.statusCode)).slice(0, 500));
+    error.code = 'FLASH_GATEWAY_HTTP_ERROR';
+    error.status = response.statusCode;
+    error.endpoint = url.origin + url.pathname;
     error.requestId = payload?.request_id || payload?.requestId || null;
     throw error;
   }
-
   return payload;
 }
 
