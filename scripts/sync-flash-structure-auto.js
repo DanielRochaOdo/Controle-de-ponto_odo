@@ -1,10 +1,9 @@
 import { createClient } from '@supabase/supabase-js';
 import { getFlashConfigurationError } from '../api/_lib/flash.js';
 import { getFlashCompanies } from '../api/_lib/flashCompanies.js';
-import { syncFlashStructureTarget } from '../api/sync-flash-structure.js';
+import { syncFlashStructureCompany } from '../api/sync-flash-structure.js';
 
 const TIME_ZONE = 'America/Fortaleza';
-const TARGETS = ['employees', 'departments', 'schedules'];
 const LOCK_TIMEOUT_MS = 4 * 60 * 60 * 1000;
 
 const getServerClient = () => {
@@ -89,44 +88,43 @@ async function main() {
 
     console.log(`Sincronizando ${companies.length} empresas, em sequência.`);
     for (const company of companies) {
-      for (const target of TARGETS) {
-        console.log(`Sincronizando empresa ${company.name}, etapa ${target}.`);
-        const { error: progressError } = await supabase
-          .from('flash_structure_sync_settings')
-          .update({
-            progress_company_name: company.name,
-            progress_target: target,
-            progress_current: 0,
-            progress_total: 0,
-            progress_unit: target === 'departments' ? 'departamentos' : 'funcionários',
-            updated_at: new Date().toISOString(),
-          })
-          .eq('id', 1)
-          .eq('is_running', true);
-        if (progressError) throw progressError;
-
-        await syncFlashStructureTarget({
-          supabase,
-          userId: admin.user_id,
-          company,
-          target,
-          onProgress: async ({ target: progressTarget, current, total, unit }) => {
-            const { error } = await supabase
-              .from('flash_structure_sync_settings')
-              .update({
-                progress_company_name: company.name,
-                progress_target: progressTarget,
-                progress_current: current,
-                progress_total: total,
-                progress_unit: unit,
-                updated_at: new Date().toISOString(),
-              })
-              .eq('id', 1)
-              .eq('is_running', true);
-            if (error) throw error;
-          },
-        });
-      }
+      const result = await syncFlashStructureCompany({
+        supabase,
+        userId: admin.user_id,
+        company,
+        onTargetStart: async (target) => {
+          console.log(`Sincronizando empresa ${company.name}, etapa ${target}.`);
+          const { error } = await supabase
+            .from('flash_structure_sync_settings')
+            .update({
+              progress_company_name: company.name,
+              progress_target: target,
+              progress_current: 0,
+              progress_total: 0,
+              progress_unit: target === 'departments' ? 'departamentos' : 'funcionários',
+              updated_at: new Date().toISOString(),
+            })
+            .eq('id', 1)
+            .eq('running_started_at', runningStartedAt);
+          if (error) throw error;
+        },
+        onProgress: async ({ target, current, total, unit }) => {
+          const { error } = await supabase
+            .from('flash_structure_sync_settings')
+            .update({
+              progress_company_name: company.name,
+              progress_target: target,
+              progress_current: current,
+              progress_total: total,
+              progress_unit: unit,
+              updated_at: new Date().toISOString(),
+            })
+            .eq('id', 1)
+            .eq('running_started_at', runningStartedAt);
+          if (error) throw error;
+        },
+      });
+      console.log(`${company.name}: ${result.employeesProcessed} funcionários, ${result.departmentsProcessed} departamentos, ${result.allocationsProcessed} horários, ${result.warningCount} avisos.`);
     }
 
     const finishedAt = new Date().toISOString();

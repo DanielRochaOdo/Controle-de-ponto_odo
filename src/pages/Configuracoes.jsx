@@ -33,15 +33,15 @@ const initialConfigTab = () => {
 
 const TARGET_UI = {
   employees: {
-    step: 1,
+    step: 2,
     icon: Users,
-    description: 'Atualiza os funcionários e captura o ID do departamento informado pela Flash.',
+    description: 'Atualiza os funcionários e seus vínculos com os departamentos.',
     countLabel: (run) => `${run?.employees_processed || 0} funcionário(s)`,
   },
   departments: {
-    step: 2,
+    step: 1,
     icon: Building,
-    description: 'Atualiza os departamentos e vincula seus nomes aos funcionários pelo ID.',
+    description: 'Atualiza os departamentos antes dos funcionários.',
     countLabel: (run) => `${run?.departments_processed || 0} departamento(s)`,
   },
   schedules: {
@@ -67,12 +67,11 @@ const isRecentRunning = (run) => {
   return Date.now() - new Date(value).getTime() < 10 * 60 * 1000;
 };
 
-const SyncAction = ({ company, target, run, activeSync, onSync, dateTime, syncBlocked }) => {
+const SyncStage = ({ company, target, run, activeSync, dateTime }) => {
   const meta = TARGET_UI[target];
   const targetMeta = FLASH_SYNC_TARGETS[target];
   const Icon = meta.icon;
   const isThisActive = activeSync?.companyKey === company.key && activeSync?.target === target;
-  const locked = Boolean(activeSync) && !isThisActive;
   const running = isThisActive || isRecentRunning(run);
   const failed = run?.status === 'failed' && !running;
   const completed = run?.status === 'completed';
@@ -127,21 +126,11 @@ const SyncAction = ({ company, target, run, activeSync, onSync, dateTime, syncBl
         )}
       </div>
 
-      {target === 'departments' && (
-        <p className="mt-2 text-[11px] leading-4 text-slate-500 dark:text-slate-400">Se os funcionários já estiverem sincronizados, os nomes dos departamentos são vinculados automaticamente pelos IDs.</p>
+      {completed && Number(run?.warning_count) > 0 && (
+        <p className="mt-2 text-xs text-amber-700 dark:text-amber-300" title={run.error_message || ''}>
+          Concluído com {run.warning_count} aviso(s).
+        </p>
       )}
-      {target === 'schedules' && (
-        <p className="mt-2 text-[11px] leading-4 text-amber-700 dark:text-amber-300">Requer funcionários sincronizados anteriormente nesta empresa.</p>
-      )}
-
-      <button
-        onClick={() => onSync(company, target)}
-        disabled={locked || running || syncBlocked}
-        className="mt-4 inline-flex h-10 items-center justify-center gap-2 rounded-xl border border-[#beddac] bg-white px-3 text-xs font-semibold text-[#2f8f17] transition hover:border-[#57D100] hover:bg-[#f3fced] disabled:cursor-not-allowed disabled:opacity-50 dark:border-slate-700 dark:bg-slate-900 dark:text-emerald-300 dark:hover:bg-slate-800"
-      >
-        <RefreshCw className={`h-4 w-4 ${running ? 'animate-spin' : ''}`} />
-        {running ? 'Sincronizando...' : targetMeta.buttonLabel}
-      </button>
     </div>
   );
 };
@@ -192,7 +181,7 @@ const Configuracoes = () => {
         setLatestImport(importRun);
         setSyncRuns(runs);
         const running = runs.find((run) => run.company_key && run.sync_target && isRecentRunning(run));
-        if (running) setActiveSync({ companyKey: running.company_key, target: running.sync_target });
+        if (running) setActiveSync((current) => current || { companyKey: running.company_key, target: running.sync_target, owned: false });
       })
       .catch((error) => toast({ title: 'Erro ao carregar configurações', description: error.message, variant: 'destructive' }));
   }, [user]);
@@ -233,8 +222,13 @@ const Configuracoes = () => {
         const rows = await fetchStructureSyncRuns(user.id);
         if (cancelled) return;
         setSyncRuns(rows);
-        const current = rows.find((run) => run.company_key === activeSync.companyKey && run.sync_target === activeSync.target);
-        if (current && current.status !== 'running') setActiveSync(null);
+        const current = rows.find((run) => run.company_key === activeSync.companyKey && isRecentRunning(run));
+        setActiveSync((previous) => {
+          if (!previous || previous.companyKey !== activeSync.companyKey) return previous;
+          if (current && previous.target !== current.sync_target) return { ...previous, target: current.sync_target };
+          if (!current && !previous.owned && !autoSync.is_running) return null;
+          return previous;
+        });
       } catch (error) {
         console.error('[Sincronização Flash] Falha ao consultar progresso:', error);
       }
@@ -245,7 +239,7 @@ const Configuracoes = () => {
       cancelled = true;
       window.clearInterval(timer);
     };
-  }, [user, activeSync]);
+  }, [user, activeSync, autoSync.is_running]);
 
   const latestRuns = useMemo(() => {
     const map = new Map();
@@ -287,29 +281,23 @@ const Configuracoes = () => {
     }
   };
 
-  const handleSync = async (company, target) => {
+  const handleSync = async (company) => {
     if (!user || activeSync || autoSync.is_enabled || autoSync.is_running) return;
-    setActiveSync({ companyKey: company.key, target });
+    setActiveSync({ companyKey: company.key, target: 'departments', owned: true });
     try {
-      const result = await syncFlashStructure(company.key, target);
-      await loadSyncRuns();
-
-      const descriptions = {
-        employees: `${result.employeesProcessed} funcionário(s) atualizado(s).`,
-        departments: `${result.departmentsProcessed} departamento(s) atualizado(s).`,
-        schedules: `${result.allocationsProcessed} alocação(ões) de horário atualizada(s) para ${result.employeesProcessed} funcionário(s).`,
-      };
-      const warning = result.warningCount
-        ? target === 'schedules'
-          ? ` ${result.warningCount} consulta(s) de horário tiveram aviso.`
-          : ` ${result.warningCount} aviso(s) de vínculo cadastral.`
-        : '';
-      toast({ title: `${company.name} sincronizada`, description: `${descriptions[target]}${warning}` });
+      const result = await syncFlashStructure(company.key, 'all');
+      await loadSyncRuns().catch(() => null);
+      const warning = result.warningCount ? ` ${result.warningCount} aviso(s); consulte as etapas abaixo.` : '';
+      toast({
+        title: result.warningCount ? `${company.name} sincronizada com avisos` : `${company.name} sincronizada`,
+        description: `${result.employeesProcessed} funcionário(s), ${result.departmentsProcessed} departamento(s) e ${result.allocationsProcessed} alocação(ões) de horário.${warning}`,
+      });
     } catch (error) {
       await loadSyncRuns().catch(() => null);
       toast({ title: `Falha em ${company.name}`, description: error.message, variant: 'destructive' });
     } finally {
       setActiveSync(null);
+      try { setAutoSync(await fetchFlashStructureAutoSyncSettings()); } catch { /* polling atualiza novamente */ }
     }
   };
 
@@ -320,7 +308,7 @@ const Configuracoes = () => {
     : 'Ainda não realizada';
 
   const toggleAutoSync = async () => {
-    if (autoSyncSaving || autoSync.is_running || profile?.role !== 'admin') return;
+    if (autoSyncSaving || activeSync || autoSync.is_running || profile?.role !== 'admin') return;
     setAutoSyncSaving(true);
     try {
       const updated = await updateFlashStructureAutoSync(!autoSync.is_enabled);
@@ -329,7 +317,7 @@ const Configuracoes = () => {
         title: updated.is_enabled ? 'Sincronização automática ativada' : 'Sincronização automática desativada',
         description: updated.is_enabled
           ? 'A sincronização geral será executada de segunda a sexta às 07h.'
-          : 'As sincronizações seletivas estão liberadas.',
+          : 'As sincronizações manuais por empresa estão liberadas.',
       });
     } catch (error) {
       toast({ title: 'Não foi possível alterar a sincronização automática', description: error.message, variant: 'destructive' });
@@ -338,7 +326,7 @@ const Configuracoes = () => {
     }
   };
 
-  const syncBlocked = !autoSyncLoaded || autoSync.is_enabled || autoSync.is_running;
+  const syncBlocked = !autoSyncLoaded || autoSync.is_enabled || autoSync.is_running || Boolean(activeSync) || profile?.role !== 'admin';
 
   return (
     <>
@@ -440,7 +428,7 @@ const Configuracoes = () => {
                     aria-checked={autoSync.is_enabled}
                     aria-label="Sincronização automática"
                     onClick={toggleAutoSync}
-                    disabled={!autoSyncLoaded || autoSyncSaving || autoSync.is_running || profile?.role !== 'admin'}
+                    disabled={!autoSyncLoaded || autoSyncSaving || Boolean(activeSync) || autoSync.is_running || profile?.role !== 'admin'}
                     className={`relative inline-flex h-7 w-12 shrink-0 items-center rounded-full p-1 transition disabled:cursor-not-allowed disabled:opacity-60 ${autoSync.is_enabled ? 'bg-[#18b44a]' : 'bg-slate-300 dark:bg-slate-700'}`}
                   >
                     <span className={`h-5 w-5 rounded-full bg-white shadow-sm transition-transform ${autoSync.is_enabled ? 'translate-x-5' : 'translate-x-0'}`} />
@@ -456,7 +444,7 @@ const Configuracoes = () => {
               <div className="mt-5 flex items-start gap-3 rounded-xl border border-[#d8ebcd] bg-[#e7f8e7] px-4 py-4 text-sm leading-6 text-[#294436] dark:border-emerald-900/60 dark:bg-emerald-950/50 dark:text-emerald-100">
                 <Clock3 className="mt-0.5 h-6 w-6 shrink-0 text-[#168638] dark:text-emerald-300" />
                 <p>
-                  <strong>{autoSync.is_enabled ? 'Ativa:' : 'Ao ativar:'}</strong> sincronização geral automática de segunda a sexta, às 07h (horário de Fortaleza). {autoSync.is_enabled ? 'Enquanto estiver ativa, não faça sincronizações manuais seletivas.' : 'Enquanto estiver ativa, não será possível executar sincronizações manuais seletivas.'}
+                  <strong>{autoSync.is_enabled ? 'Ativa:' : 'Ao ativar:'}</strong> sincronização geral automática de segunda a sexta, às 07h (horário de Fortaleza). {autoSync.is_enabled ? 'Enquanto estiver ativa, não faça sincronizações manuais por empresa.' : 'Enquanto estiver ativa, não será possível executar sincronizações manuais por empresa.'}
                 </p>
               </div>
 
@@ -500,20 +488,26 @@ const Configuracoes = () => {
                         <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">{company.cnpj ? `CNPJ ${company.cnpj}` : 'CNPJ não informado no catálogo local'}</p>
                       </div>
                     </div>
-                    <span className="rounded-full bg-[#f0fae9] px-3 py-1.5 text-xs font-medium text-[#2f8f17] dark:bg-emerald-950 dark:text-emerald-300">Sincronização seletiva</span>
+                    <button
+                      type="button"
+                      onClick={() => handleSync(company)}
+                      disabled={syncBlocked}
+                      className="inline-flex h-11 items-center justify-center gap-2 rounded-xl bg-[#57D100] px-4 text-sm font-semibold text-[#064E2C] transition hover:bg-[#48b800] disabled:cursor-not-allowed disabled:opacity-50"
+                    >
+                      <RefreshCw className={`h-4 w-4 ${activeSync?.companyKey === company.key ? 'animate-spin' : ''}`} />
+                      {activeSync?.companyKey === company.key ? 'Sincronizando empresa...' : 'Sincronizar empresa'}
+                    </button>
                   </div>
 
                   <div className="mt-5 grid gap-3 lg:grid-cols-3">
-                    {['employees', 'departments', 'schedules'].map((target) => (
-                      <SyncAction
+                    {['departments', 'employees', 'schedules'].map((target) => (
+                      <SyncStage
                         key={target}
                         company={company}
                         target={target}
                         run={latestRuns.get(syncKey(company.key, target))}
                         activeSync={activeSync}
-                        onSync={handleSync}
                         dateTime={dateTime}
-                        syncBlocked={syncBlocked}
                       />
                     ))}
                   </div>
