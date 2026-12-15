@@ -14,7 +14,6 @@ import { clearedProgress, readStructureSyncSettings, recoverExpiredStructureLock
 
 const VALID_TARGETS = new Set(['employees', 'departments', 'schedules', 'all']);
 const FLASH_ATTENDANCE_BASE_URL = 'https://api.flashapp.services/time-and-attendance/v1/';
-const SCHEDULE_HISTORY_START = '2026-01-01';
 
 const getServerClient = () => {
   const url = process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL;
@@ -50,26 +49,13 @@ const dateForTimezone = (date, timeZone) => {
   return `${year}-${month}-${day}`;
 };
 
-const scheduleWindows = () => {
+// Restaura a janela do commit 04f43f9: uma consulta por funcionário,
+// de 1º de janeiro de dois anos antes até hoje, sem divisão mensal.
+const scheduleWindow = () => {
   const timeZone = process.env.APP_TIMEZONE || 'America/Fortaleza';
   const today = dateForTimezone(new Date(), timeZone);
-  const currentMonth = today.slice(0, 7);
-  const windows = [];
-  const cursor = new Date(`${SCHEDULE_HISTORY_START}T12:00:00Z`);
-
-  while (cursor.toISOString().slice(0, 7) <= currentMonth) {
-    const year = cursor.getUTCFullYear();
-    const monthIndex = cursor.getUTCMonth();
-    const month = String(monthIndex + 1).padStart(2, '0');
-    const startDate = `${year}-${month}-01`;
-    const monthEnd = new Date(Date.UTC(year, monthIndex + 1, 0, 12)).toISOString().slice(0, 10);
-    const endDate = startDate.slice(0, 7) === currentMonth ? today : monthEnd;
-
-    windows.push({ month: startDate.slice(0, 7), startDate, endDate });
-    cursor.setUTCMonth(cursor.getUTCMonth() + 1);
-  }
-
-  return windows;
+  const year = Number(today.slice(0, 4));
+  return { startDate: `${year - 2}-01-01`, endDate: today };
 };
 
 const sanitizeEmployee = (employee) => {
@@ -273,52 +259,34 @@ const allocationDedupKey = (allocation) => {
   ].join(':');
 };
 
-async function loadScheduleAllocations(company, employees, windows, onProgress) {
+async function loadScheduleAllocations(company, employees, window, onProgress) {
   let allocationsFound = 0;
   let warningCount = 0;
   let externalIdFallbacks = 0;
-  let monthQueries = 0;
-  let emptyMonths = 0;
   const concurrency = 5;
 
   // Mantém o limite de cinco consultas simultâneas, sem esperar o
   // funcionário mais lento de um lote para começar o próximo.
   const results = await mapConcurrent(employees, concurrency, async (employee) => {
-    const rows = [];
-    const warnings = [];
-    let fallbackCount = 0;
-    let checkedMonths = 0;
-    let employeeEmptyMonths = 0;
-    for (const window of windows) {
-      checkedMonths += 1;
-      const result = await loadEmployeeScheduleWindow(company, employee, window);
-      rows.push(...result.rows);
-      if (result.fallbackUsed) fallbackCount += 1;
-      if (result.empty) employeeEmptyMonths += 1;
-      for (const { window: failedWindow, error } of result.errors) {
-        warnings.push({
-          employeeId: employee?.flash_employee_id || null,
-          externalId: employee?.external_id || null,
-          employeeName: employee?.employee_name || null,
-          month: failedWindow.month,
-          message: error?.message || 'Falha ao consultar horário.',
-          flashStatus: error?.status || null,
-          flashEndpoint: error?.endpoint || null,
-          flashRequestId: error?.requestId || null,
-        });
-      }
-    }
-    return { rows, warnings, fallbackCount, checkedMonths, emptyMonths: employeeEmptyMonths };
+    const result = await loadEmployeeScheduleWindow(company, employee, window);
+    const warnings = result.errors.map(({ error }) => ({
+      employeeId: employee?.flash_employee_id || null,
+      externalId: employee?.external_id || null,
+      employeeName: employee?.employee_name || null,
+      message: error?.message || 'Falha ao consultar horário.',
+      flashStatus: error?.status || null,
+      flashEndpoint: error?.endpoint || null,
+      flashRequestId: error?.requestId || null,
+    }));
+    return { rows: result.rows, warnings, fallbackUsed: result.fallbackUsed };
   }, async (result, processed) => {
     allocationsFound += result.rows.length;
     warningCount += result.warnings.length;
-    externalIdFallbacks += result.fallbackCount;
-    monthQueries += result.checkedMonths;
-    emptyMonths += result.emptyMonths;
+    if (result.fallbackUsed) externalIdFallbacks += 1;
     if (processed % concurrency === 0 || processed === employees.length) {
       await onProgress({
         processed, total: employees.length, allocationsFound,
-        warnings: warningCount, externalIdFallbacks, monthQueries, emptyMonths,
+        warnings: warningCount, externalIdFallbacks,
       });
     }
   });
@@ -331,7 +299,7 @@ async function loadScheduleAllocations(company, employees, windows, onProgress) 
   }
   return {
     allocations: [...uniqueAllocations.values()],
-    warnings, externalIdFallbacks, monthQueries, emptyMonths,
+    warnings, externalIdFallbacks,
   };
 }
 
@@ -482,19 +450,12 @@ async function syncSchedules({ supabase, userId, company, runId, syncedAt, onPro
     }
   }
 
-  const windows = scheduleWindows();
-  const firstWindow = windows[0];
-  const lastWindow = windows[windows.length - 1];
-  const windowSummary = {
-    startDate: firstWindow?.startDate || SCHEDULE_HISTORY_START,
-    endDate: lastWindow?.endDate || SCHEDULE_HISTORY_START,
-    months: windows.length,
-  };
+  const window = scheduleWindow();
 
   await onProgress?.({ target: 'schedules', current: 0, total: employees.length, unit: 'funcionários' });
 
   await updateRun(supabase, runId, {
-    current_stage: `Consultando horários mês a mês desde jan/2026 (${windows.length} competências)`,
+    current_stage: 'Consultando horários dos funcionários',
     current_company_employees_total: employees.length,
     current_company_employees_processed: 0,
   });
@@ -503,16 +464,14 @@ async function syncSchedules({ supabase, userId, company, runId, syncedAt, onPro
     allocations,
     warnings,
     externalIdFallbacks,
-    monthQueries,
-    emptyMonths,
   } = await loadScheduleAllocations(
     company,
     employees,
-    windows,
+    window,
     async ({ processed, total, allocationsFound, warnings: warningCount }) => {
       await onProgress?.({ target: 'schedules', current: processed, total, unit: 'funcionários' });
       await updateRun(supabase, runId, {
-        current_stage: `Consultando horários mês a mês desde jan/2026 (${windows.length} competências)`,
+        current_stage: 'Consultando horários dos funcionários',
         current_company_employees_total: total,
         current_company_employees_processed: processed,
         allocations_processed: allocationsFound,
@@ -578,9 +537,7 @@ async function syncSchedules({ supabase, userId, company, runId, syncedAt, onPro
     warningCount: warnings.length,
     warnings,
     externalIdFallbacks,
-    monthQueries,
-    emptyMonths,
-    scheduleWindow: windowSummary,
+    scheduleWindow: window,
   };
 }
 
@@ -635,8 +592,6 @@ export async function syncFlashStructureCompany({
     warningCount: departmentResult.warningCount + employeeResult.warningCount + scheduleResult.warningCount,
     warnings: [...departmentResult.warnings, ...employeeResult.warnings, ...scheduleResult.warnings],
     externalIdFallbacks: scheduleResult.externalIdFallbacks,
-    monthQueries: scheduleResult.monthQueries,
-    emptyMonths: scheduleResult.emptyMonths,
     departmentLinks: employeeResult.departmentLinks,
     scheduleWindow: scheduleResult.scheduleWindow,
   };
@@ -746,7 +701,7 @@ export default async function handler(req, res) {
       const firstWarning = result.warnings?.[0] || null;
       const errorMessage = result.warningCount
         ? currentTarget === 'schedules'
-          ? `${result.warningCount} consulta(s) mensal(is) tiveram falha ao consultar horário. Primeiro aviso: ${firstWarning?.employeeName || 'colaborador'}${firstWarning?.month ? ` (${firstWarning.month})` : ''} — ${firstWarning?.message || 'falha não detalhada'}${firstWarning?.flashStatus ? ` [Flash HTTP ${firstWarning.flashStatus}]` : ''}`.slice(0, 1000)
+          ? `${result.warningCount} funcionário(s) tiveram falha ao consultar horário. Primeiro aviso: ${firstWarning?.employeeName || 'colaborador'} — ${firstWarning?.message || 'falha não detalhada'}${firstWarning?.flashStatus ? ` [Flash HTTP ${firstWarning.flashStatus}]` : ''}`.slice(0, 1000)
           : `${result.warningCount} aviso(s) de vínculo cadastral.`
         : null;
 
@@ -798,8 +753,6 @@ export default async function handler(req, res) {
       warningCount: result.warningCount,
       warnings: result.warnings.slice(0, 20),
       externalIdFallbacks: result.externalIdFallbacks || 0,
-      monthQueries: result.monthQueries || 0,
-      emptyMonths: result.emptyMonths || 0,
       departmentLinks: result.departmentLinks || null,
       scheduleWindow: result.scheduleWindow || null,
       finishedAt,
