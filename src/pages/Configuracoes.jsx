@@ -1,3 +1,4 @@
+import { syncCompanySequentially } from '@/lib/syncCompanySequentially';
 import React, { useEffect, useMemo, useState } from 'react';
 import { Helmet } from 'react-helmet';
 import { Building, Clock3, RefreshCw, Save, Users } from 'lucide-react';
@@ -288,8 +289,11 @@ const Configuracoes = () => {
     if (!user || !autoSyncLoaded || profile?.role !== 'admin' || activeSync || autoSync.is_enabled || autoSync.is_running) return;
     setActiveSync({ companyKey: company.key, target: 'departments' });
     try {
-      const result = await syncFlashStructure(company.key, 'all');
-      await loadSyncRuns().catch(() => null);
+      const result = await syncCompanySequentially(company.key, syncFlashStructure, async (target) => {
+        setActiveSync({ companyKey: company.key, target });
+      }, async () => {
+        await loadSyncRuns().catch(() => null);
+      });
       const warning = result.warningCount ? ` ${result.warningCount} aviso(s); consulte as etapas abaixo.` : '';
       toast({
         title: result.warningCount ? `${company.name} sincronizada com avisos` : `${company.name} sincronizada`,
